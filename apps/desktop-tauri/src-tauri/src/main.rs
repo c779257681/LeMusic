@@ -202,6 +202,16 @@ fn open_external_url(url: String) -> CmdResult<()> {
 fn main() {
     tracing_subscriber::fmt::init();
 
+    // Write unexpected release panics to local crash.log for easy diagnosis
+    std::panic::set_hook(Box::new(|info| {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let _ = std::fs::write(dir.join("lemusic_crash.log"), format!("{info}\n"));
+            }
+        }
+        eprintln!("{info}");
+    }));
+
     let (adapters, win_media) = create_windows_adapters();
     let core = LeMusicCore::new(adapters).expect("无法初始化 LeMusicCore");
 
@@ -212,11 +222,14 @@ fn main() {
             core: Arc::clone(&core),
         })
         .setup(move |app| {
-            // 1. Register Tauri event sink & start core background tasks
+            // 1. Register Tauri event sink & start core background tasks INSIDE Tauri's Tokio runtime
             core_setup.register_sink(Arc::new(TauriEventSink {
                 app: app.handle().clone(),
             }));
-            core_setup.start_background_tasks();
+            let core_bg = Arc::clone(&core_setup);
+            tauri::async_runtime::spawn(async move {
+                core_bg.start_background_tasks();
+            });
 
             // 2. Attach main window HWND to Windows SMTC
             if let Some(main_win) = app.get_webview_window("main") {

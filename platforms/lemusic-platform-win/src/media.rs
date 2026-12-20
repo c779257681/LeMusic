@@ -9,7 +9,7 @@ use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, M
 /// Windows SMTC (System Media Transport Controls) bridge for media keys, lock screen & volume overlay
 pub struct WindowsMediaBridge {
     controls: Mutex<Option<MediaControls>>,
-    handler: Mutex<Option<Arc<dyn Fn(MediaKeyAction) + Send + Sync>>>,
+    handler: Arc<Mutex<Option<Arc<dyn Fn(MediaKeyAction) + Send + Sync>>>>,
 }
 
 // SAFETY: Access to MediaControls is strictly serialized behind Mutex
@@ -20,7 +20,7 @@ impl Default for WindowsMediaBridge {
     fn default() -> Self {
         Self {
             controls: Mutex::new(None),
-            handler: Mutex::new(None),
+            handler: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -35,7 +35,7 @@ impl WindowsMediaBridge {
         };
         match MediaControls::new(config) {
             Ok(mut mc) => {
-                let handler_clone = self.handler.lock().clone();
+                let handler_slot = Arc::clone(&self.handler);
                 let _ = mc.attach(move |ev: MediaControlEvent| {
                     let action = match ev {
                         MediaControlEvent::Play => Some(MediaKeyAction::Play),
@@ -46,7 +46,8 @@ impl WindowsMediaBridge {
                         MediaControlEvent::Stop => Some(MediaKeyAction::Stop),
                         _ => None,
                     };
-                    if let (Some(act), Some(cb)) = (action, &handler_clone) {
+                    let cb = handler_slot.lock().clone();
+                    if let (Some(act), Some(cb)) = (action, cb) {
                         cb(act);
                     }
                 });

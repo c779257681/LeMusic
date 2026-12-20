@@ -110,15 +110,21 @@ impl LeMusicCore {
         Ok(core)
     }
 
-    /// Start background loops (session restore, SMTC media keys, 150ms playback ticker)
+    /// Start background loops using the current Tokio runtime handle
     pub fn start_background_tasks(self: &Arc<Self>) {
-        // 1. Wire OS SystemMediaBridge hardware/taskbar media keys -> Core
+        self.start_background_tasks_with_handle(tokio::runtime::Handle::current());
+    }
+
+    /// Start background loops safely from any OS/UI thread by passing an explicit Tokio Handle
+    pub fn start_background_tasks_with_handle(self: &Arc<Self>, handle: tokio::runtime::Handle) {
+        // 1. Wire OS SystemMediaBridge hardware/taskbar media keys -> Core (safe on Windows COM thread!)
         let core_for_keys = Arc::clone(self);
+        let key_handle = handle.clone();
         self.adapters
             .media_bridge
             .on_media_command(Arc::new(move |action| {
                 let c = Arc::clone(&core_for_keys);
-                tokio::spawn(async move {
+                key_handle.spawn(async move {
                     let cmd = match action {
                         MediaKeyAction::Play => AppCommand::Resume,
                         MediaKeyAction::Pause => AppCommand::Pause,
@@ -133,7 +139,7 @@ impl LeMusicCore {
 
         // 2. Restore Bilibili credentials from OS SecretStore (Windows Credential Manager)
         let core_auth = Arc::clone(self);
-        tokio::spawn(async move {
+        handle.spawn(async move {
             if let Ok(Some(creds)) = core_auth.adapters.secret_store.load_bili_credentials().await {
                 core_auth.provider.set_credentials(Some(creds));
                 match core_auth.provider.fetch_current_user().await {
@@ -159,7 +165,7 @@ impl LeMusicCore {
 
         // 3. Playback progress, lyric sync, spectrum & auto-next ticker (150ms)
         let core_tick = Arc::clone(self);
-        tokio::spawn(async move {
+        handle.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(150));
             let mut tick_count: u64 = 0;
             loop {
