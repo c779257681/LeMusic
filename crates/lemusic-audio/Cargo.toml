@@ -1,0 +1,10 @@
+[package]
+name = "lemusic-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lemusic-domain.workspace = true
+symphonia.workspace = true
+rustfft.workspace = true
+parking_lot.workspace = true

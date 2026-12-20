@@ -1,0 +1,78 @@
+@import "tailwindcss";
+
+:root {
+  --lm-accent: #1ece9a;
+  --lm-accent-hover: #18b988;
+  --lm-accent-soft: rgba(30, 206, 154, 0.12);
+  --lm-sidebar-bg: #f6f6f6;
+  --lm-main-bg: #ffffff;
+  --lm-surface: #f7f8fa;
+  --lm-surface-hover: #f0f2f5;
+  --lm-border: #eceef2;
+  --lm-text: #1f2329;
+  --lm-text-secondary: #646a73;
+  --lm-text-muted: #98a0ad;
+  --lm-player-bg: #ffffff;
+}
+
+.dark {
+  --lm-accent: #1ece9a;
+  --lm-accent-hover: #27dfa8;
+  --lm-accent-soft: rgba(30, 206, 154, 0.16);
+  --lm-sidebar-bg: #171718;
+  --lm-main-bg: #1e1e20;
+  --lm-surface: #262629;
+  --lm-surface-hover: #2e2e32;
+  --lm-border: #2c2c30;
+  --lm-text: #f2f3f5;
+  --lm-text-secondary: #a1a7b3;
+  --lm-text-muted: #6e7480;
+  --lm-player-bg: #1b1b1e;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: "Microsoft YaHei UI", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.lyric-window-mode,
+.lyric-window-mode body,
+.lyric-window-mode #app {
+  background: transparent !important;
+}
+
+/* Custom sleek QQ-Music-style scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(130, 138, 150, 0.28);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(130, 138, 150, 0.48);
+}
+
+@keyframes spinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.animate-vinyl {
+  animation: spinSlow 24s linear infinite;
+}
+.animate-vinyl-paused {
+  animation: spinSlow 24s linear infinite;
+  animation-play-state: paused;
+}

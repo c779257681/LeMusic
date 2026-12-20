@@ -1,0 +1,1178 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use lemusic_domain::{
+    BiliCredentials, BiliFavFolder, BiliSearchCandidate, BiliUserInfo, BiliVideoInfo,
+    BiliVideoPart, DomainError, DomainResult, MusicSegment, QualityPreference, QualityTier,
+    QrLoginPollResult, QrLoginSession, ResolvedAudioStream, AnalysisMethod,
+};
+use parking_lot::RwLock;
+use qrcode::render::svg;
+use qrcode::QrCode;
+use regex::Regex;
+use reqwest::header::{HeaderMap, HeaderValue, COOKIE, REFERER, USER_AGENT};
+use reqwest::{Client, Url};
+use serde_json::Value;
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::wbi::{extract_key_from_url, WbiKeys};
+
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const BILI_REFERER: &str = "https://www.bilibili.com/";
+
+/// Enforces strict host isolation: Bilibili credentials are NEVER sent outside bilibili.com/bilivideo.com
+fn assert_bili_host(raw_url: &str) -> DomainResult<Url> {
+    let url = Url::parse(raw_url).map_err(|e| DomainError::InvalidInput(e.to_string()))?;
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let allowed = host == "bilibili.com"
+        || host.ends_with(".bilibili.com")
+        || host == "bilivideo.com"
+        || host.ends_with(".bilivideo.com")
+        || host.ends_with(".bilivideo.cn")
+        || host.ends_with(".akamaized.net")
+        || host.ends_with(".hdslb.com")
+        || host == "b23.tv";
+    if !allowed {
+        return Err(DomainError::AuthRequired(format!(
+            "安全策略拦截：拒绝向非 B 站域名 ({host}) 发送带凭据请求"
+        )));
+    }
+    Ok(url)
+}
+
+pub struct BiliProvider {
+    /// Strictly scoped to *.bilibili.com / *.bilivideo.com
+    bili_client: Client,
+    /// Completely isolated, zero cookies, used for lyrics / AcoustID / external playlists
+    public_client: Client,
+    credentials: RwLock<Option<BiliCredentials>>,
+    guest_buvid3: RwLock<Option<String>>,
+    wbi_keys: RwLock<Option<WbiKeys>>,
+    rate_gate: Arc<AsyncMutex<Instant>>,
+}
+
+impl BiliProvider {
+    pub fn new() -> DomainResult<Self> {
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
+        default_headers.insert(REFERER, HeaderValue::from_static(BILI_REFERER));
+
+        let bili_client = Client::builder()
+            .default_headers(default_headers)
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| DomainError::Network(e.to_string()))?;
+
+        let mut pub_headers = HeaderMap::new();
+        pub_headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
+        let public_client = Client::builder()
+            .default_headers(pub_headers)
+            .timeout(Duration::from_secs(12))
+            .build()
+            .map_err(|e| DomainError::Network(e.to_string()))?;
+
+        Ok(Self {
+            bili_client,
+            public_client,
+            credentials: RwLock::new(None),
+            guest_buvid3: RwLock::new(None),
+            wbi_keys: RwLock::new(None),
+            rate_gate: Arc::new(AsyncMutex::new(Instant::now() - Duration::from_secs(1))),
+        })
+    }
+
+    pub fn public_client(&self) -> &Client {
+        &self.public_client
+    }
+
+    pub fn set_credentials(&self, creds: Option<BiliCredentials>) {
+        *self.credentials.write() = creds;
+        // Refresh WBI keys when auth state changes
+        *self.wbi_keys.write() = None;
+    }
+
+    pub fn get_credentials(&self) -> Option<BiliCredentials> {
+        self.credentials.read().clone()
+    }
+
+    fn build_cookie_header(&self) -> Option<String> {
+        if let Some(c) = self.credentials.read().as_ref() {
+            let mut parts = vec![format!("SESSDATA={}", c.sessdata)];
+            if !c.bili_jct.is_empty() {
+                parts.push(format!("bili_jct={}", c.bili_jct));
+            }
+            if !c.dede_user_id.is_empty() {
+                parts.push(format!("DedeUserID={}", c.dede_user_id));
+            }
+            if let Some(b3) = self.guest_buvid3.read().as_ref() {
+                parts.push(format!("buvid3={b3}"));
+            }
+            return Some(parts.join("; "));
+        }
+        self.guest_buvid3
+            .read()
+            .as_ref()
+            .map(|b3| format!("buvid3={b3}"))
+    }
+
+    async fn throttle(&self, min_gap_ms: u64) {
+        let mut last = self.rate_gate.lock().await;
+        let elapsed = last.elapsed();
+        let target = Duration::from_millis(min_gap_ms);
+        if elapsed < target {
+            tokio::time::sleep(target - elapsed).await;
+        }
+        *last = Instant::now();
+    }
+
+    async fn ensure_guest_buvid3(&self) {
+        if self.guest_buvid3.read().is_some() {
+            return;
+        }
+        if let Ok(resp) = self
+            .bili_client
+            .get("https://api.bilibili.com/x/frontend/finger/spi")
+            .send()
+            .await
+        {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(b3) = v.pointer("/data/b_3").and_then(|x| x.as_str()) {
+                    *self.guest_buvid3.write() = Some(b3.to_string());
+                }
+            }
+        }
+    }
+
+    async fn bili_get_json(&self, url: &str, query: &[(String, String)]) -> DomainResult<Value> {
+        let parsed = assert_bili_host(url)?;
+        self.ensure_guest_buvid3().await;
+
+        let mut req = self.bili_client.get(parsed).query(query);
+        if let Some(cookie) = self.build_cookie_header() {
+            req = req.header(COOKIE, cookie);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DomainError::Network(e.to_string()))?;
+
+        if resp.status().as_u16() == 412 {
+            return Err(DomainError::RateLimited {
+                code: -412,
+                message: "请求过于频繁触发 B 站风控，请稍后再试或扫码登录账号".into(),
+            });
+        }
+
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| DomainError::Parse(e.to_string()))?;
+
+        let code = val.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+        if code == -412 || code == -352 {
+            return Err(DomainError::RateLimited {
+                code,
+                message: val
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("触发平台风控校验")
+                    .to_string(),
+            });
+        }
+        if code != 0 {
+            let msg = val
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("B 站接口返回异常");
+            return Err(DomainError::Network(format!("B 站接口错误 ({code}): {msg}")));
+        }
+
+        Ok(val)
+    }
+
+    async fn ensure_wbi_keys(&self) -> DomainResult<WbiKeys> {
+        if let Some(k) = self.wbi_keys.read().as_ref() {
+            if !k.is_expired() {
+                return Ok(k.clone());
+            }
+        }
+
+        let parsed = assert_bili_host("https://api.bilibili.com/x/web-interface/nav")?;
+        let mut req = self.bili_client.get(parsed);
+        if let Some(cookie) = self.build_cookie_header() {
+            req = req.header(COOKIE, cookie);
+        }
+        let val: Value = req
+            .send()
+            .await
+            .map_err(|e| DomainError::Network(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| DomainError::Parse(e.to_string()))?;
+
+        let img_url = val
+            .pointer("/data/wbi_img/img_url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DomainError::Parse("未能获取 B 站 WBI img_url".into()))?;
+        let sub_url = val
+            .pointer("/data/wbi_img/sub_url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DomainError::Parse("未能获取 B 站 WBI sub_url".into()))?;
+
+        let keys = WbiKeys {
+            img_key: extract_key_from_url(img_url),
+            sub_key: extract_key_from_url(sub_url),
+            fetched_at: Utc::now().timestamp(),
+        };
+        *self.wbi_keys.write() = Some(keys.clone());
+        Ok(keys)
+    }
+
+    async fn bili_get_wbi(&self, url: &str, params: Vec<(String, String)>) -> DomainResult<Value> {
+        let keys = self.ensure_wbi_keys().await?;
+        let signed = keys.sign_params(params);
+        self.bili_get_json(url, &signed).await
+    }
+
+    // ---- Bilibili Authentication (QR Login + User Info) ----
+
+    pub async fn generate_qr_login(&self) -> DomainResult<QrLoginSession> {
+        let val = self
+            .bili_get_json(
+                "https://passport.bilibili.com/x/passport-login/web/qrcode/generate",
+                &[],
+            )
+            .await?;
+        let url = val
+            .pointer("/data/url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DomainError::Parse("二维码链接缺失".into()))?
+            .to_string();
+        let qrcode_key = val
+            .pointer("/data/qrcode_key")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DomainError::Parse("qrcode_key 缺失".into()))?
+            .to_string();
+
+        let code = QrCode::new(url.as_bytes()).map_err(|e| DomainError::Internal(e.to_string()))?;
+        let qr_svg = code
+            .render::<svg::Color<'_>>()
+            .min_dimensions(200, 200)
+            .quiet_zone(true)
+            .dark_color(svg::Color("#111827"))
+            .light_color(svg::Color("#FFFFFF"))
+            .build();
+
+        Ok(QrLoginSession {
+            qrcode_key,
+            url,
+            qr_svg,
+        })
+    }
+
+    pub async fn poll_qr_login(
+        &self,
+        qrcode_key: &str,
+    ) -> DomainResult<(QrLoginPollResult, Option<BiliCredentials>)> {
+        let url = assert_bili_host(
+            "https://passport.bilibili.com/x/passport-login/web/qrcode/poll",
+        )?;
+        let resp = self
+            .bili_client
+            .get(url)
+            .query(&[("qrcode_key", qrcode_key)])
+            .send()
+            .await
+            .map_err(|e| DomainError::Network(e.to_string()))?;
+
+        // Extract Set-Cookie before consuming body
+        let mut sessdata = String::new();
+        let mut bili_jct = String::new();
+        let mut dede_user_id = String::new();
+        for hv in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+            if let Ok(s) = hv.to_str() {
+                if let Some(pair) = s.split(';').next() {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        match k.trim() {
+                            "SESSDATA" => sessdata = v.trim().to_string(),
+                            "bili_jct" => bili_jct = v.trim().to_string(),
+                            "DedeUserID" => dede_user_id = v.trim().to_string(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| DomainError::Parse(e.to_string()))?;
+
+        let status_code = val.pointer("/data/code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        match status_code {
+            86101 => Ok((QrLoginPollResult::Waiting, None)),
+            86090 => Ok((QrLoginPollResult::Scanned, None)),
+            86038 => Ok((QrLoginPollResult::Expired, None)),
+            0 => {
+                // Fallback: also parse query params from data.url if Set-Cookie omitted any
+                if let Some(login_url) = val.pointer("/data/url").and_then(|v| v.as_str()) {
+                    if let Ok(u) = Url::parse(login_url) {
+                        for (k, v) in u.query_pairs() {
+                            if k == "SESSDATA" && sessdata.is_empty() {
+                                sessdata = v.to_string();
+                            } else if k == "bili_jct" && bili_jct.is_empty() {
+                                bili_jct = v.to_string();
+                            } else if k == "DedeUserID" && dede_user_id.is_empty() {
+                                dede_user_id = v.to_string();
+                            }
+                        }
+                    }
+                }
+                let refresh_token = val
+                    .pointer("/data/refresh_token")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+
+                let creds = BiliCredentials {
+                    sessdata,
+                    bili_jct,
+                    dede_user_id,
+                    refresh_token,
+                    updated_at: Utc::now().timestamp(),
+                };
+                self.set_credentials(Some(creds.clone()));
+                let user = self.fetch_current_user().await?.ok_or_else(|| {
+                    DomainError::AuthRequired("登录已确认但获取用户信息失败".into())
+                })?;
+                Ok((QrLoginPollResult::Success { user }, Some(creds)))
+            }
+            other => {
+                let msg = val
+                    .pointer("/data/message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("扫码登录异常");
+                Ok((
+                    QrLoginPollResult::Error {
+                        message: format!("状态码 {other}: {msg}"),
+                    },
+                    None,
+                ))
+            }
+        }
+    }
+
+    pub async fn fetch_current_user(&self) -> DomainResult<Option<BiliUserInfo>> {
+        if self.credentials.read().is_none() {
+            return Ok(None);
+        }
+        let parsed = assert_bili_host("https://api.bilibili.com/x/web-interface/nav")?;
+        let mut req = self.bili_client.get(parsed);
+        if let Some(cookie) = self.build_cookie_header() {
+            req = req.header(COOKIE, cookie);
+        }
+        let val: Value = req
+            .send()
+            .await
+            .map_err(|e| DomainError::Network(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| DomainError::Parse(e.to_string()))?;
+
+        let is_login = val
+            .pointer("/data/isLogin")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !is_login {
+            return Ok(None);
+        }
+
+        Ok(Some(BiliUserInfo {
+            mid: val.pointer("/data/mid").and_then(|v| v.as_u64()).unwrap_or(0),
+            uname: val
+                .pointer("/data/uname")
+                .and_then(|v| v.as_str())
+                .unwrap_or("B站用户")
+                .to_string(),
+            face: normalize_url(
+                val.pointer("/data/face")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            ),
+            vip_status: val
+                .pointer("/data/vipStatus")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u8,
+            vip_label: val
+                .pointer("/data/vip/label/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            level: val
+                .pointer("/data/level_info/current_level")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u8,
+        }))
+    }
+
+    pub async fn check_cookie_needs_refresh(&self) -> DomainResult<bool> {
+        if self.credentials.read().is_none() {
+            return Ok(false);
+        }
+        let val = self
+            .bili_get_json(
+                "https://passport.bilibili.com/x/passport-login/web/cookie/info",
+                &[],
+            )
+            .await?;
+        Ok(val
+            .pointer("/data/refresh")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
+    pub async fn like_video(&self, bvid: &str) -> DomainResult<()> {
+        let creds = self
+            .credentials
+            .read()
+            .clone()
+            .ok_or_else(|| DomainError::AuthRequired("请先扫码登录 B 站账号后再点赞".into()))?;
+        let url = assert_bili_host("https://api.bilibili.com/x/web-interface/archive/like")?;
+        let cookie = self.build_cookie_header().unwrap_or_default();
+        let resp = self
+            .bili_client
+            .post(url)
+            .header(COOKIE, cookie)
+            .form(&[("bvid", bvid), ("like", "1"), ("csrf", &creds.bili_jct)])
+            .send()
+            .await
+            .map_err(|e| DomainError::Network(e.to_string()))?;
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| DomainError::Parse(e.to_string()))?;
+        let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if code != 0 && code != 65006 {
+            // 65006 = 已赞过
+            return Err(DomainError::Network(
+                val.get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("点赞失败")
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    // ---- Video Info, Multi-P, Chapters & Comments ----
+
+    pub async fn resolve_short_link(&self, raw: &str) -> DomainResult<String> {
+        if let Some(bvid) = extract_bvid(raw) {
+            return Ok(bvid);
+        }
+        if raw.contains("b23.tv") {
+            let url = assert_bili_host(raw.trim())?;
+            let resp = self
+                .bili_client
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| DomainError::Network(e.to_string()))?;
+            let final_url = resp.url().as_str().to_string();
+            if let Some(bvid) = extract_bvid(&final_url) {
+                return Ok(bvid);
+            }
+        }
+        Err(DomainError::InvalidInput(format!(
+            "未能从输入中解析出有效 BV 号: {raw}"
+        )))
+    }
+
+    pub async fn get_video_info(&self, bvid: &str) -> DomainResult<BiliVideoInfo> {
+        let val = self
+            .bili_get_json(
+                "https://api.bilibili.com/x/web-interface/view",
+                &[("bvid".into(), bvid.to_string())],
+            )
+            .await?;
+
+        let d = val
+            .get("data")
+            .ok_or_else(|| DomainError::NotFound(format!("未找到视频 {bvid}")))?;
+
+        let mut pages = Vec::new();
+        if let Some(arr) = d.get("pages").and_then(|p| p.as_array()) {
+            for p in arr {
+                pages.push(BiliVideoPart {
+                    cid: p.get("cid").and_then(|v| v.as_u64()).unwrap_or(0),
+                    page: p.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+                    part_title: p
+                        .get("part")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    duration_ms: p.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) * 1000,
+                });
+            }
+        }
+
+        let tags = self.get_video_tags(bvid).await.unwrap_or_default();
+
+        Ok(BiliVideoInfo {
+            bvid: d
+                .get("bvid")
+                .and_then(|v| v.as_str())
+                .unwrap_or(bvid)
+                .to_string(),
+            aid: d.get("aid").and_then(|v| v.as_u64()).unwrap_or(0),
+            title: d
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            desc: d
+                .get("desc")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            cover_url: normalize_url(d.get("pic").and_then(|v| v.as_str()).unwrap_or("")),
+            uploader: d
+                .pointer("/owner/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            uploader_mid: d
+                .pointer("/owner/mid")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            tid: d.get("tid").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            duration_ms: d.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) * 1000,
+            play_count: d
+                .pointer("/stat/view")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            like_count: d
+                .pointer("/stat/like")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            fav_count: d
+                .pointer("/stat/favorite")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            tags,
+            pages,
+        })
+    }
+
+    pub async fn get_video_tags(&self, bvid: &str) -> DomainResult<Vec<String>> {
+        let val = self
+            .bili_get_json(
+                "https://api.bilibili.com/x/tag/archive/tags",
+                &[("bvid".into(), bvid.to_string())],
+            )
+            .await?;
+        let tags = val
+            .get("data")
+            .and_then(|d| d.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.get("tag_name").and_then(|n| n.as_str()))
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(tags)
+    }
+
+    /// Fetch official Bilibili video chapters (view_points) for L1 instant music segmentation
+    pub async fn get_video_chapters(&self, bvid: &str, cid: u64) -> DomainResult<Vec<MusicSegment>> {
+        let val = self
+            .bili_get_wbi(
+                "https://api.bilibili.com/x/player/wbi/v2",
+                vec![
+                    ("bvid".into(), bvid.to_string()),
+                    ("cid".into(), cid.to_string()),
+                ],
+            )
+            .await?;
+
+        let mut segments = Vec::new();
+        if let Some(points) = val.pointer("/data/view_points").and_then(|v| v.as_array()) {
+            for pt in points {
+                let from = pt.get("from").and_then(|v| v.as_u64()).unwrap_or(0) * 1000;
+                let to = pt.get("to").and_then(|v| v.as_u64()).unwrap_or(0) * 1000;
+                let content = pt
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if to > from + 15_000 {
+                    segments.push(MusicSegment {
+                        start_ms: from,
+                        end_ms: to,
+                        confidence: 0.96,
+                        suggested_title: if content.is_empty() {
+                            None
+                        } else {
+                            Some(content)
+                        },
+                        method: AnalysisMethod::Chapter,
+                    });
+                }
+            }
+        }
+        Ok(segments)
+    }
+
+    /// Fetch top comments for L1 "空降指挥部" timestamp parsing
+    pub async fn get_top_comments(&self, aid: u64) -> DomainResult<Vec<String>> {
+        if aid == 0 {
+            return Ok(vec![]);
+        }
+        let val = self
+            .bili_get_json(
+                "https://api.bilibili.com/x/v2/reply",
+                &[
+                    ("type".into(), "1".into()),
+                    ("oid".into(), aid.to_string()),
+                    ("sort".into(), "2".into()), // 按热度
+                    ("ps".into(), "8".into()),
+                ],
+            )
+            .await?;
+
+        let mut out = Vec::new();
+        if let Some(top) = val
+            .pointer("/data/upper/top/content/message")
+            .and_then(|v| v.as_str())
+        {
+            out.push(top.to_string());
+        }
+        if let Some(replies) = val.pointer("/data/replies").and_then(|v| v.as_array()) {
+            for r in replies {
+                if let Some(msg) = r.pointer("/content/message").and_then(|v| v.as_str()) {
+                    out.push(msg.to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // ---- High-Quality DASH Audio Stream Resolution (Hi-Res FLAC / Dolby / 192K / 132K / 64K) ----
+
+    pub async fn resolve_audio_stream(
+        &self,
+        bvid: &str,
+        cid: u64,
+        pref: QualityPreference,
+        override_tier: Option<QualityTier>,
+    ) -> DomainResult<ResolvedAudioStream> {
+        let val = self
+            .bili_get_wbi(
+                "https://api.bilibili.com/x/player/wbi/playurl",
+                vec![
+                    ("bvid".into(), bvid.to_string()),
+                    ("cid".into(), cid.to_string()),
+                    ("fnval".into(), "4048".into()), // Enable all DASH + Hi-Res FLAC + Dolby nodes
+                    ("fnver".into(), "0".into()),
+                    ("fourk".into(), "1".into()),
+                ],
+            )
+            .await?;
+
+        let dash = val
+            .pointer("/data/dash")
+            .ok_or_else(|| DomainError::NotFound("该视频未返回 DASH 纯音频流（可能受地区或版权限制）".into()))?;
+
+        let mut streams: Vec<ResolvedAudioStream> = Vec::new();
+
+        // 1. Hi-Res FLAC (30251)
+        if let Some(flac) = dash.pointer("/flac/audio") {
+            if let Some(s) = parse_dash_audio_node(flac, Some(QualityTier::HiRes)) {
+                streams.push(s);
+            }
+        }
+        // 2. Dolby (30250)
+        if let Some(dolby_arr) = dash.pointer("/dolby/audio").and_then(|v| v.as_array()) {
+            if let Some(first) = dolby_arr.first() {
+                if let Some(s) = parse_dash_audio_node(first, Some(QualityTier::Dolby)) {
+                    streams.push(s);
+                }
+            }
+        }
+        // 3. Standard DASH audio tracks (30280 / 30232 / 30216)
+        if let Some(arr) = dash.get("audio").and_then(|v| v.as_array()) {
+            for node in arr {
+                if let Some(s) = parse_dash_audio_node(node, None) {
+                    streams.push(s);
+                }
+            }
+        }
+
+        if streams.is_empty() {
+            return Err(DomainError::NotFound("未解析到可用纯音频流地址".into()));
+        }
+
+        let mut available: Vec<QualityTier> = streams.iter().map(|s| s.quality).collect();
+        available.dedup();
+
+        // Compatibility-first priority order (note: Symphonia natively decodes FLAC & AAC;
+        // Dolby E-AC-3/AC-4 is skipped automatically unless user specifically tests override)
+        let priority: Vec<QualityTier> = if let Some(ov) = override_tier {
+            vec![
+                ov,
+                QualityTier::HiRes,
+                QualityTier::High192k,
+                QualityTier::Medium132k,
+                QualityTier::Low64k,
+            ]
+        } else {
+            match pref {
+                QualityPreference::AutoHighest | QualityPreference::HiResFirst => vec![
+                    QualityTier::HiRes,
+                    QualityTier::High192k,
+                    QualityTier::Medium132k,
+                    QualityTier::Low64k,
+                ],
+                QualityPreference::Balanced192k => vec![
+                    QualityTier::High192k,
+                    QualityTier::Medium132k,
+                    QualityTier::HiRes,
+                    QualityTier::Low64k,
+                ],
+                QualityPreference::DataSaver => vec![
+                    QualityTier::Medium132k,
+                    QualityTier::Low64k,
+                    QualityTier::High192k,
+                ],
+            }
+        };
+
+        let mut chosen = priority
+            .iter()
+            .find_map(|tier| streams.iter().find(|s| s.quality == *tier).cloned())
+            .unwrap_or_else(|| streams[0].clone());
+
+        chosen.available_qualities = available;
+        Ok(chosen)
+    }
+
+    pub async fn download_audio_bytes(&self, stream: &ResolvedAudioStream) -> DomainResult<Vec<u8>> {
+        let mut urls = vec![stream.url.clone()];
+        urls.extend(stream.backup_urls.clone());
+
+        let mut last_err = String::new();
+        for raw_url in urls {
+            if raw_url.is_empty() {
+                continue;
+            }
+            let Ok(parsed) = assert_bili_host(&raw_url) else {
+                continue;
+            };
+            let res = self
+                .bili_client
+                .get(parsed)
+                .header(REFERER, BILI_REFERER)
+                .header(USER_AGENT, BROWSER_UA)
+                .timeout(Duration::from_secs(45))
+                .send()
+                .await;
+
+            match res {
+                Ok(resp) if resp.status().is_success() => {
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| DomainError::Network(e.to_string()))?;
+                    if !bytes.is_empty() {
+                        return Ok(bytes.to_vec());
+                    }
+                }
+                Ok(resp) => {
+                    last_err = format!("HTTP {}", resp.status());
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+        Err(DomainError::Network(format!("音频流下载失败: {last_err}")))
+    }
+
+    // ---- Search, Music Ranking, Related Videos & Favorites ----
+
+    pub async fn search_videos(
+        &self,
+        keyword: &str,
+        music_only: bool,
+        order: &str,
+        page: u32,
+    ) -> DomainResult<Vec<BiliSearchCandidate>> {
+        self.throttle(350).await;
+        let mut params = vec![
+            ("search_type".into(), "video".into()),
+            ("keyword".into(), keyword.trim().to_string()),
+            ("page".into(), page.max(1).to_string()),
+            ("order".into(), order.to_string()),
+        ];
+        if music_only {
+            params.push(("tids".into(), "3".into())); // 音乐区
+        }
+
+        let val = self
+            .bili_get_wbi("https://api.bilibili.com/x/web-interface/wbi/search/type", params)
+            .await?;
+
+        let mut results = Vec::new();
+        if let Some(arr) = val.pointer("/data/result").and_then(|v| v.as_array()) {
+            for item in arr {
+                let bvid = item
+                    .get("bvid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if bvid.is_empty() {
+                    continue;
+                }
+                let raw_title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let title = strip_html_tags(raw_title);
+                let dur_str = item.get("duration").and_then(|v| v.as_str()).unwrap_or("0:00");
+                let tid = item
+                    .get("typeid")
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    })
+                    .unwrap_or(0) as u32;
+
+                results.push(BiliSearchCandidate {
+                    bvid,
+                    cid: None,
+                    title,
+                    uploader: item
+                        .get("author")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    uploader_mid: item.get("mid").and_then(|v| v.as_u64()).unwrap_or(0),
+                    cover_url: normalize_url(item.get("pic").and_then(|v| v.as_str()).unwrap_or("")),
+                    duration_ms: parse_duration_str_ms(dur_str),
+                    play_count: item.get("play").and_then(|v| v.as_u64()).unwrap_or(0),
+                    tid,
+                    match_score: 0.0,
+                    score_reason: String::new(),
+                });
+            }
+        }
+        Ok(results)
+    }
+
+    pub async fn get_music_ranking(&self, rid: u32) -> DomainResult<Vec<BiliSearchCandidate>> {
+        let val = self
+            .bili_get_wbi(
+                "https://api.bilibili.com/x/web-interface/ranking/v2",
+                vec![("rid".into(), rid.to_string()), ("type".into(), "all".into())],
+            )
+            .await?;
+
+        let mut list = Vec::new();
+        if let Some(arr) = val.pointer("/data/list").and_then(|v| v.as_array()) {
+            for item in arr.iter().take(40) {
+                let bvid = item
+                    .get("bvid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if bvid.is_empty() {
+                    continue;
+                }
+                list.push(BiliSearchCandidate {
+                    bvid,
+                    cid: item.get("cid").and_then(|v| v.as_u64()),
+                    title: item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    uploader: item
+                        .pointer("/owner/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    uploader_mid: item
+                        .pointer("/owner/mid")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    cover_url: normalize_url(item.get("pic").and_then(|v| v.as_str()).unwrap_or("")),
+                    duration_ms: item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) * 1000,
+                    play_count: item
+                        .pointer("/stat/view")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    tid: item.get("tid").and_then(|v| v.as_u64()).unwrap_or(rid as u64) as u32,
+                    match_score: 0.0,
+                    score_reason: "B 站音乐区热门榜".into(),
+                });
+            }
+        }
+        Ok(list)
+    }
+
+    pub async fn get_related_videos(&self, bvid: &str) -> DomainResult<Vec<BiliSearchCandidate>> {
+        self.throttle(250).await;
+        let val = self
+            .bili_get_json(
+                "https://api.bilibili.com/x/web-interface/archive/related",
+                &[("bvid".into(), bvid.to_string())],
+            )
+            .await?;
+
+        let mut list = Vec::new();
+        if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+            for item in arr {
+                let bvid = item
+                    .get("bvid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if bvid.is_empty() {
+                    continue;
+                }
+                list.push(BiliSearchCandidate {
+                    bvid,
+                    cid: item.get("cid").and_then(|v| v.as_u64()),
+                    title: item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    uploader: item
+                        .pointer("/owner/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    uploader_mid: item
+                        .pointer("/owner/mid")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    cover_url: normalize_url(item.get("pic").and_then(|v| v.as_str()).unwrap_or("")),
+                    duration_ms: item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) * 1000,
+                    play_count: item
+                        .pointer("/stat/view")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    tid: item.get("tid").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    match_score: 0.0,
+                    score_reason: String::new(),
+                });
+            }
+        }
+        Ok(list)
+    }
+
+    pub async fn list_user_fav_folders(&self, mid: u64) -> DomainResult<Vec<BiliFavFolder>> {
+        let val = self
+            .bili_get_json(
+                "https://api.bilibili.com/x/v3/fav/folder/created/list-all",
+                &[("up_mid".into(), mid.to_string())],
+            )
+            .await?;
+
+        let mut out = Vec::new();
+        if let Some(arr) = val.pointer("/data/list").and_then(|v| v.as_array()) {
+            for item in arr {
+                let attr = item.get("attr").and_then(|v| v.as_u64()).unwrap_or(0);
+                out.push(BiliFavFolder {
+                    id: item.get("id").and_then(|v| v.as_u64()).unwrap_or(0),
+                    title: item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("收藏夹")
+                        .to_string(),
+                    media_count: item
+                        .get("media_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32,
+                    cover_url: normalize_url(
+                        item.get("cover").and_then(|v| v.as_str()).unwrap_or(""),
+                    ),
+                    is_private: (attr & 1) != 0,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn get_fav_folder_medias(
+        &self,
+        media_id: u64,
+    ) -> DomainResult<(String, Vec<BiliSearchCandidate>)> {
+        let mut all = Vec::new();
+        let mut folder_title = format!("B站收藏夹 {media_id}");
+        for page in 1..=10 {
+            self.throttle(300).await;
+            let val = self
+                .bili_get_json(
+                    "https://api.bilibili.com/x/v3/fav/resource/list",
+                    &[
+                        ("media_id".into(), media_id.to_string()),
+                        ("pn".into(), page.to_string()),
+                        ("ps".into(), "20".into()),
+                    ],
+                )
+                .await?;
+
+            if page == 1 {
+                if let Some(t) = val.pointer("/data/info/title").and_then(|v| v.as_str()) {
+                    folder_title = t.to_string();
+                }
+            }
+
+            if let Some(arr) = val.pointer("/data/medias").and_then(|v| v.as_array()) {
+                for m in arr {
+                    let bvid = m
+                        .get("bvid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let title = m.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    if bvid.is_empty() || title == "已失效视频" {
+                        continue;
+                    }
+                    all.push(BiliSearchCandidate {
+                        bvid,
+                        cid: None,
+                        title: title.to_string(),
+                        uploader: m
+                            .pointer("/upper/name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        uploader_mid: m
+                            .pointer("/upper/mid")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        cover_url: normalize_url(
+                            m.get("cover").and_then(|v| v.as_str()).unwrap_or(""),
+                        ),
+                        duration_ms: m.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) * 1000,
+                        play_count: m
+                            .pointer("/cnt_info/play")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        tid: 3,
+                        match_score: 100.0,
+                        score_reason: "B站收藏夹".into(),
+                    });
+                }
+            }
+
+            let has_more = val
+                .pointer("/data/has_more")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !has_more {
+                break;
+            }
+        }
+        Ok((folder_title, all))
+    }
+}
+
+fn parse_dash_audio_node(
+    node: &Value,
+    forced_tier: Option<QualityTier>,
+) -> Option<ResolvedAudioStream> {
+    let url = node
+        .get("baseUrl")
+        .or_else(|| node.get("base_url"))
+        .and_then(|v| v.as_str())?
+        .to_string();
+    if url.is_empty() {
+        return None;
+    }
+    let id = node.get("id").and_then(|v| v.as_u64()).unwrap_or(30216) as u32;
+    let backup_urls = node
+        .get("backupUrl")
+        .or_else(|| node.get("backup_url"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(ResolvedAudioStream {
+        url,
+        backup_urls,
+        quality: forced_tier.unwrap_or_else(|| QualityTier::from_bili_id(id)),
+        bandwidth: node.get("bandwidth").and_then(|v| v.as_u64()).unwrap_or(0),
+        codecs: node
+            .get("codecs")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        mime_type: node
+            .get("mimeType")
+            .or_else(|| node.get("mime_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("audio/mp4")
+            .to_string(),
+        available_qualities: vec![],
+    })
+}
+
+pub fn extract_bvid(text: &str) -> Option<String> {
+    let re = Regex::new(r"(?i)(BV[0-9A-Za-z]{10})").ok()?;
+    re.captures(text).map(|c| c[1].to_string())
+}
+
+pub fn extract_fav_media_id(text: &str) -> Option<u64> {
+    let re = Regex::new(r"(?:fid=|ml)(\d{5,})").ok()?;
+    re.captures(text)
+        .and_then(|c| c[1].parse::<u64>().ok())
+}
+
+pub fn normalize_url(raw: &str) -> String {
+    if raw.starts_with("//") {
+        format!("https:{raw}")
+    } else if raw.starts_with("http://") {
+        raw.replacen("http://", "https://", 1)
+    } else {
+        raw.to_string()
+    }
+}
+
+pub fn strip_html_tags(s: &str) -> String {
+    let re = Regex::new(r"<[^>]+>").unwrap();
+    re.replace_all(s, "")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#39;", "'")
+        .trim()
+        .to_string()
+}
+
+pub fn parse_duration_str_ms(s: &str) -> u64 {
+    let parts: Vec<u64> = s.split(':').filter_map(|p| p.trim().parse().ok()).collect();
+    match parts.as_slice() {
+        [m, sec] => (m * 60 + sec) * 1000,
+        [h, m, sec] => (h * 3600 + m * 60 + sec) * 1000,
+        [sec] => sec * 1000,
+        _ => 0,
+    }
+}
+
+pub fn is_bili_music_tid(tid: u32) -> bool {
+    matches!(
+        tid,
+        3 | 28 | 29 | 30 | 31 | 59 | 130 | 193 | 194 | 243 | 244 | 266 | 267
+    )
+}

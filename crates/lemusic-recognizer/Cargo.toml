@@ -1,0 +1,11 @@
+[package]
+name = "lemusic-recognizer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lemusic-domain.workspace = true
+lemusic-audio.workspace = true
+rustfft.workspace = true
+regex.workspace = true
+md5.workspace = true

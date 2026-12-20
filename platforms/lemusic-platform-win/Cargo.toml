@@ -1,0 +1,15 @@
+[package]
+name = "lemusic-platform-win"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lemusic-domain.workspace = true
+cpal.workspace = true
+async-trait.workspace = true
+parking_lot.workspace = true
+dirs.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+keyring = { version = "3", features = ["windows-native"] }
+souvlaki = "0.7"

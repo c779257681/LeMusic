@@ -1,0 +1,18 @@
+[package]
+name = "lemusic-provider"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lemusic-domain.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+md5.workspace = true
+regex.workspace = true
+url.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+qrcode.workspace = true

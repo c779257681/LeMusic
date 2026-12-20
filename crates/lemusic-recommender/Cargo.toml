@@ -1,0 +1,13 @@
+[package]
+name = "lemusic-recommender"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lemusic-domain.workspace = true
+lemusic-provider.workspace = true
+lemusic-storage.workspace = true
+lemusic-recognizer.workspace = true
+chrono.workspace = true
+rand.workspace = true
+tracing.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "lemusic-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lemusic-domain.workspace = true
+lemusic-storage.workspace = true
+lemusic-provider.workspace = true
+lemusic-audio.workspace = true
+lemusic-recognizer.workspace = true
+lemusic-recommender.workspace = true
+lemusic-importer.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+rand.workspace = true
+tracing.workspace = true
+serde_json.workspace = true
