@@ -1,0 +1,8 @@
+# Caddy 自动申请 HTTPS 证书（推荐，最省心，原生支持 WebSocket 与 Range 流）
+# 将 music.example.com 替换为你的域名，保存至 /etc/caddy/Caddyfile 后执行 systemctl reload caddy
+
+music.example.com {
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+    }
+}

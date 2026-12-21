@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - feat/web-player
+      - main
+  pull_request:
+    branches:
+      - feat/web-player
+      - main
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-check:
+    name: Frontend Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: |
+            apps/desktop-tauri/web-ui/package-lock.json
+            apps/web-app/package-lock.json
+
+      - name: Install & build Desktop UI
+        run: |
+          npm --prefix apps/desktop-tauri/web-ui ci --no-audit --no-fund
+          ./apps/desktop-tauri/web-ui/node_modules/.bin/tsc --noEmit -p apps/desktop-tauri/web-ui/tsconfig.json
+          npm --prefix apps/desktop-tauri/web-ui run build
+
+      - name: Install & build Web App (PC + Mobile PWA)
+        if: hashFiles('apps/web-app/package.json') != ''
+        run: |
+          npm --prefix apps/web-app ci --no-audit --no-fund
+          ./apps/web-app/node_modules/.bin/tsc --noEmit -p apps/web-app/tsconfig.json
+          npm --prefix apps/web-app run build
+
+      - name: Verify Tailwind CSS scanned shared UI packages
+        if: hashFiles('apps/web-app/package.json') != ''
+        run: |
+          grep -q "grid-cols-12" apps/web-app/dist/assets/*.css
+          grep -q "col-span-6" apps/web-app/dist/assets/*.css
+          grep -q "grid-cols-12" apps/desktop-tauri/web-ui/dist/assets/*.css
+
+  rust-linux-check:
+    name: Rust Core & Web Server Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run cross-platform core & web-server tests
+        run: |
+          if [ -d crates/lemusic-http ]; then
+            cargo test --locked \
+              -p lemusic-domain \
+              -p lemusic-storage \
+              -p lemusic-provider \
+              -p lemusic-audio \
+              -p lemusic-recognizer \
+              -p lemusic-recommender \
+              -p lemusic-importer \
+              -p lemusic-core \
+              -p lemusic-http \
+              -p lemusic-platform-server \
+              -p lemusic-server
+          else
+            cargo test --locked \
+              -p lemusic-domain \
+              -p lemusic-storage \
+              -p lemusic-provider \
+              -p lemusic-audio \
+              -p lemusic-recognizer \
+              -p lemusic-recommender \
+              -p lemusic-importer \
+              -p lemusic-core
+          fi
+
+  rust-windows-check:
+    name: Rust Full Workspace Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js for Desktop UI assets
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: apps/desktop-tauri/web-ui/package-lock.json
+
+      - name: Build Desktop UI dist (required by tauri-build)
+        run: |
+          npm.cmd --prefix apps\desktop-tauri\web-ui ci --no-audit --no-fund
+          npm.cmd --prefix apps\desktop-tauri\web-ui run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full workspace tests
+        run: cargo test --workspace --locked
+
+  docker-smoke:
+    name: Docker Build & Health Smoke Test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/feat/web-player' || github.base_ref == 'feat/web-player'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image locally
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: lemusic-web:ci-smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test container endpoints
+        run: |
+          docker run -d --rm --name lemusic-ci-smoke \
+            -p 127.0.0.1:18080:8080 \
+            -e LEMUSIC_ACCESS_PASSWORD=ci-secret \
+            lemusic-web:ci-smoke
+          trap 'docker logs lemusic-ci-smoke || true; docker rm -f lemusic-ci-smoke || true' EXIT
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/healthz | grep -q '"ok":true'
+          curl -fsS http://127.0.0.1:18080/api/v1/health | grep -q '"auth_required":true'
+          curl -fsS http://127.0.0.1:18080/ | grep -q 'manifest.webmanifest'
+          curl -fsS http://127.0.0.1:18080/manifest.webmanifest | grep -q 'LeMusic'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/v1/playlists)" = "401"

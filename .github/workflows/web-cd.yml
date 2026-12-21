@@ -1,0 +1,225 @@
+name: Web CD (GHCR + VPS SSH Auto-Deploy)
+
+on:
+  push:
+    branches:
+      - feat/web-player
+    tags:
+      - "web-v*"
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "LeMusic项目书.md"
+      - "AGENTS.md"
+  workflow_dispatch:
+    inputs:
+      skip_deploy:
+        description: "只构建并推送镜像到 GHCR，不执行 VPS SSH 部署"
+        type: boolean
+        default: false
+
+concurrency:
+  group: web-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  verify:
+    name: Pre-Deploy Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: apps/web-app/package-lock.json
+
+      - name: Typecheck & build Web App
+        run: |
+          npm --prefix apps/web-app ci --no-audit --no-fund
+          ./apps/web-app/node_modules/.bin/tsc --noEmit -p apps/web-app/tsconfig.json
+          npm --prefix apps/web-app run build
+          grep -q "grid-cols-12" apps/web-app/dist/assets/*.css
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test server & HTTP gateway
+        run: |
+          cargo test --locked \
+            -p lemusic-core \
+            -p lemusic-http \
+            -p lemusic-platform-server \
+            -p lemusic-server
+
+  build-and-push:
+    name: Build & Push Docker Image to GHCR
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_name: ${{ steps.meta.outputs.image_name }}
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute GHCR image name and short SHA
+        id: repo
+        run: |
+          echo "name=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU (only when multi-arch enabled)
+        if: vars.DOCKER_PLATFORMS != '' && contains(vars.DOCKER_PLATFORMS, 'arm64')
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: docker_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.repo.outputs.name }}
+          tags: |
+            type=raw,value=web-latest,enable=${{ github.ref == 'refs/heads/feat/web-player' || startsWith(github.ref, 'refs/tags/web-v') }}
+            type=raw,value=web-sha-${{ steps.repo.outputs.short_sha }}
+            type=semver,pattern={{version}},prefix=web-,enable=${{ startsWith(github.ref, 'refs/tags/web-v') }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ vars.DOCKER_PLATFORMS || 'linux/amd64' }}
+          push: true
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          labels: ${{ steps.docker_meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Export pushed image reference
+        id: meta
+        run: |
+          echo "image_name=${{ env.REGISTRY }}/${{ steps.repo.outputs.name }}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=web-sha-${{ steps.repo.outputs.short_sha }}" >> "$GITHUB_OUTPUT"
+
+  deploy-vps:
+    name: Deploy to Public VPS via SSH
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: ${{ inputs.skip_deploy != true }}
+    steps:
+      - name: Checkout repository (for deploy/compose.prod.yml)
+        uses: actions/checkout@v4
+
+      - name: Check VPS SSH secrets availability
+        id: check
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::尚未配置 VPS 部署 Secrets（DEPLOY_HOST / DEPLOY_USER / DEPLOY_SSH_KEY），已跳过 SSH 自动部署；镜像已成功推送至 GHCR。"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy new image to VPS over SSH
+        if: steps.check.outputs.ready == 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          IMAGE_NAME: ${{ needs.build-and-push.outputs.image_name }}
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          SSH_PORT="${DEPLOY_PORT:-22}"
+          TARGET_DIR="${DEPLOY_PATH:-/opt/lemusic}"
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          SSH_OPTS=(-i ~/.ssh/deploy_key -p "$SSH_PORT" -o BatchMode=yes -o ConnectTimeout=15)
+          SCP_OPTS=(-i ~/.ssh/deploy_key -P "$SSH_PORT" -o BatchMode=yes -o ConnectTimeout=15)
+          if [ -n "$DEPLOY_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+            chmod 600 ~/.ssh/known_hosts
+            SSH_OPTS+=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts)
+            SCP_OPTS+=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts)
+          else
+            SSH_OPTS+=(-o StrictHostKeyChecking=accept-new)
+            SCP_OPTS+=(-o StrictHostKeyChecking=accept-new)
+          fi
+
+          # Ensure target directory exists and upload latest compose.prod.yml (never touches .env!)
+          ssh "${SSH_OPTS[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p $(printf '%q' "$TARGET_DIR")"
+          scp "${SCP_OPTS[@]}" deploy/compose.prod.yml "${DEPLOY_USER}@${DEPLOY_HOST}:${TARGET_DIR}/compose.yaml"
+
+          # Pull exact SHA image and roll out with health verification (pass secrets via stdin, not ps args)
+          {
+            printf 'export IMAGE_REF=%q\n' "${IMAGE_NAME}:${IMAGE_TAG}"
+            printf 'export TARGET_DIR=%q\n' "${TARGET_DIR}"
+            printf 'export GHCR_USER=%q\n' "${GHCR_USERNAME:-${{ github.repository_owner }}}"
+            printf 'export GHCR_TOKEN=%q\n' "${GHCR_READ_TOKEN}"
+            cat <<'REMOTE_EOF'
+          set -euo pipefail
+          cd "$TARGET_DIR"
+
+          if [ ! -f .env ]; then
+            echo "::warning::未找到 $TARGET_DIR/.env，将使用默认环境变量启动（建议在 VPS 创建 .env 配置 LEMUSIC_ACCESS_PASSWORD）"
+            touch .env
+          fi
+
+          if [ -n "$GHCR_TOKEN" ]; then
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          fi
+
+          export LEMUSIC_IMAGE="$IMAGE_REF"
+          echo "Deploying $LEMUSIC_IMAGE in $TARGET_DIR ..."
+          docker compose pull
+          docker compose up -d --remove-orphans
+
+          # Verify container health
+          for i in $(seq 1 20); do
+            if docker compose exec -T lemusic curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+              echo "LeMusic deployed and healthy ($LEMUSIC_IMAGE)"
+              docker image prune -f >/dev/null 2>&1 || true
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "Health check failed! Recent logs:"
+          docker compose logs --tail=80 lemusic || true
+          exit 1
+          REMOTE_EOF
+          } | ssh "${SSH_OPTS[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" 'bash -s'

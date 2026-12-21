@@ -1,9 +1,10 @@
 FROM node:24-bookworm-slim AS ui
 WORKDIR /src
-COPY package.json ./
+COPY apps/web-app/package.json apps/web-app/package-lock.json apps/web-app/
+RUN npm --prefix apps/web-app ci --no-audit --no-fund
 COPY packages/ packages/
 COPY apps/web-app/ apps/web-app/
-RUN npm --prefix apps/web-app ci --no-audit --no-fund && npm --prefix apps/web-app run build
+RUN npm --prefix apps/web-app run build
 
 FROM rust:bookworm AS server
 WORKDIR /src

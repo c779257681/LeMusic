@@ -1,0 +1,22 @@
+services:
+  lemusic:
+    image: ${LEMUSIC_IMAGE:-ghcr.io/c779257681/lemusic:web-latest}
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      LEMUSIC_DATA_DIR: "/data"
+    ports:
+      - "${LEMUSIC_BIND:-127.0.0.1}:${LEMUSIC_PORT:-8080}:8080"
+    volumes:
+      - music-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  music-data:
