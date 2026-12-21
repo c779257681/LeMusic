@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import RecommendationFeedback from "./RecommendationFeedback.vue";
 import { computed, ref } from "vue";
 import {
   Play,
@@ -167,6 +168,7 @@ function toggleQueueDrawer() {
           </div>
 
           <div class="flex items-center gap-3 mt-1 text-[var(--lm-text-secondary)]">
+            <RecommendationFeedback v-if="track" :track="track" />
             <button
               v-if="track"
               @click="store.dispatch({ type: 'toggle_like', payload: { track } })"

@@ -99,6 +99,8 @@ pub enum AppCommand {
     DislikeTrack {
         track_id: String,
     },
+    RecommendationFeedback { track_id: String, action: String },
+    PlaySearchResult { track: Track, replace_queue: Vec<Track> },
     StartPrivateFm,
 
     // Cross-platform Playlist Import
@@ -112,6 +114,10 @@ pub enum AppCommand {
     },
     ResumeImportJob {
         job_id: String,
+    },
+    RetryFailedImports {
+        job_id: String,
+        preference: ImportPreference,
     },
     SelectImportCandidate {
         item_id: i64,

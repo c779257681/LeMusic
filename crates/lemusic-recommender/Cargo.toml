@@ -9,5 +9,6 @@ lemusic-provider.workspace = true
 lemusic-storage.workspace = true
 lemusic-recognizer.workspace = true
 chrono.workspace = true
-rand.workspace = true
+serde.workspace = true
+tokio.workspace = true
 tracing.workspace = true

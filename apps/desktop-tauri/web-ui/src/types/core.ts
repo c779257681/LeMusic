@@ -99,6 +99,14 @@ export interface RecommendationItem {
   source_tag: string;
 }
 
+export interface RecommendationFeedbackEntry {
+  track_id: string;
+  action: string;
+  title: string;
+  artist: string;
+  updated_at: number;
+}
+
 export interface TasteProfileSummary {
   total_plays: number;
   total_listen_minutes: number;
@@ -156,7 +164,7 @@ export interface BiliSearchCandidate {
   score_reason: string;
 }
 
-export type ImportMatchStatus = "pending" | "auto_ok" | "review" | "failed";
+export type ImportMatchStatus = "pending" | "auto_ok" | "review" | "failed" | "search_error";
 
 export interface ImportPreference {
   allow_covers: boolean;
@@ -288,6 +296,8 @@ export type AppCommand =
   | { type: "add_track_to_playlist"; payload: { playlist_id: string; track: Track } }
   | { type: "remove_track_from_playlist"; payload: { playlist_id: string; track_id: string } }
   | { type: "import_bili_fav"; payload: { media_id: number; title: string | null } }
+  | { type: "play_search_result"; payload: { track: Track; replace_queue: Track[] } }
+  | { type: "recommendation_feedback"; payload: { track_id: string; action: string } }
   | { type: "dislike_track"; payload: { track_id: string } }
   | { type: "start_private_fm" }
   | {
@@ -299,6 +309,7 @@ export type AppCommand =
       };
     }
   | { type: "pause_import_job"; payload: { job_id: string } }
+  | { type: "retry_failed_imports"; payload: { job_id: string; preference: ImportPreference } }
   | { type: "resume_import_job"; payload: { job_id: string } }
   | { type: "select_import_candidate"; payload: { item_id: number; bvid: string } }
   | { type: "logout_bili" }

@@ -24,6 +24,22 @@ const activeJob = computed(
   () => store.importJobs.find((j) => j.id === store.activeImportJobId) ?? null
 );
 
+const searchErrors = computed(() =>
+  store.activeImportItems.filter(i => i.job_id === activeJob.value?.id && i.match_status === "search_error").length
+);
+
+function retryFailed() {
+  if (!activeJob.value) return;
+  filterStatus.value = "all";
+  return store.dispatch({
+    type: "retry_failed_imports",
+    payload: {
+      job_id: activeJob.value.id,
+      preference: { allow_covers: allowCovers.value, prefer_official: preferOfficial.value, auto_accept_score: 75 },
+    },
+  });
+}
+
 const filteredItems = computed(() => {
   if (filterStatus.value === "all") return store.activeImportItems;
   return store.activeImportItems.filter((i) => i.match_status === filterStatus.value);
@@ -169,14 +185,23 @@ function previewCandidate(c: BiliSearchCandidate) {
                 来源: {{ activeJob.platform }} · 状态: {{ activeJob.status }}
               </span>
             </div>
-            <div class="flex items-center gap-4 mt-1 text-xs">
+            <div class="flex flex-wrap items-center gap-4 mt-1 text-xs">
               <span class="text-emerald-500">自动入库: {{ activeJob.auto_ok_count }}</span>
               <span class="text-amber-500">待确认: {{ activeJob.review_count }}</span>
-              <span class="text-rose-500">未匹配: {{ activeJob.failed_count }}</span>
+              <span class="text-rose-500">未匹配: {{ Math.max(0, activeJob.failed_count - searchErrors) }}</span>
+              <span class="text-orange-500">搜索异常: {{ searchErrors }}</span>
             </div>
           </div>
 
           <div class="flex items-center gap-2">
+            <button
+              v-if="activeJob.status !== 'running' && activeJob.failed_count > 0"
+              @click="retryFailed"
+              title="使用当前匹配设置重试未匹配和搜索异常的歌曲"
+              class="px-3 py-1.5 rounded-lg bg-[var(--lm-accent)] text-white text-xs cursor-pointer"
+            >
+              {{ activeJob.status === 'paused' ? '重试并继续' : '重试失败歌曲' }} ({{ activeJob.failed_count }})
+            </button>
             <button
               v-if="activeJob.status === 'running'"
               @click="store.dispatch({ type: 'pause_import_job', payload: { job_id: activeJob.id } })"
@@ -210,6 +235,7 @@ function previewCandidate(c: BiliSearchCandidate) {
             v-for="tab in [
               { id: 'all', label: '全部条目' },
               { id: 'review', label: '待人工确认' },
+              { id: 'search_error', label: '搜索异常' },
               { id: 'failed', label: '未匹配' },
               { id: 'auto_ok', label: '已自动入库' },
             ]"
@@ -245,7 +271,8 @@ function previewCandidate(c: BiliSearchCandidate) {
                   {{ item.raw_artist }}
                 </span>
               </div>
-              <span class="text-[11px] font-mono text-[var(--lm-text-muted)] shrink-0">
+              <span v-if="item.match_status === 'search_error'" class="text-xs text-orange-500">搜索异常</span>
+              <span v-else class="text-[11px] font-mono text-[var(--lm-text-muted)] shrink-0">
                 匹配分 {{ item.match_score.toFixed(0) }}
               </span>
             </div>

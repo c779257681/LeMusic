@@ -186,6 +186,7 @@ pub enum PlayEventType {
     Skip,
     Like,
     Dislike,
+    SearchPlay,
     Repeat,
 }
 
@@ -205,6 +206,15 @@ pub struct RecommendationItem {
     pub score: f32,
     pub reason: String,
     pub source_tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecommendationFeedbackEntry {
+    pub track_id: String,
+    pub action: String,
+    pub title: String,
+    pub artist: String,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +311,21 @@ pub struct BiliSearchCandidate {
     pub score_reason: String,
 }
 
+impl BiliSearchCandidate {
+    pub fn is_preferred_label(&self) -> bool {
+        let name = self.uploader.trim();
+        // Prefer stable IDs when available. Never infer the uploader from the video title.
+        const LABELS: &[(u64, &str)] = &[
+            (486906719, "索尼音乐中国"),
+            (1745584728, "杰威尔音乐"),
+            (1736485735, "相信音乐"),
+        ];
+        LABELS.iter().any(|&(mid, label)| {
+            self.uploader_mid == mid || (self.uploader_mid == 0 && name == label)
+        }) || matches!(name, "环球音乐中国" | "华纳音乐国际" | "华研国际音乐" | "滚石唱片")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BiliFavFolder {
     pub id: u64,
@@ -328,6 +353,7 @@ pub enum ImportMatchStatus {
     AutoOk,
     Review,
     Failed,
+    SearchError,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2108,6 +2108,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 
@@ -2130,6 +2131,7 @@ dependencies = [
 name = "lemusic-provider"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "lemusic-domain",
  "md5",
@@ -2164,7 +2166,8 @@ dependencies = [
  "lemusic-provider",
  "lemusic-recognizer",
  "lemusic-storage",
- "rand 0.8.8",
+ "serde",
+ "tokio",
  "tracing",
 ]
 

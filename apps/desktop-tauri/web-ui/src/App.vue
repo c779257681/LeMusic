@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import {
   Search,
   Sparkles,
@@ -39,10 +39,17 @@ const newPlaylistDesc = ref("");
 const playlistFilter = ref("");
 
 const recTracks = computed(() => store.recommendations.map((r) => r.track));
+const FEEDBACK_ACTION_LABELS: Record<string, string> = {
+  more: "多推荐",
+  less: "少推荐",
+  less_artist: "少推歌手",
+  dislike: "已屏蔽",
+};
+
 const recReasons = computed(() => {
   const m: Record<string, string> = {};
   for (const r of store.recommendations) {
-    m[r.track.id] = r.reason;
+    m[r.track.id] = [r.reason, r.source_tag].filter(Boolean).join(" · ");
   }
   return m;
 });
@@ -72,9 +79,19 @@ const MUSIC_CHANNELS = [
   { rid: 29, label: "音乐现场" },
 ];
 
+let dailyTimer: number | undefined;
 onMounted(() => {
   store.init();
+  let lastDay = new Date().toDateString();
+  dailyTimer = window.setInterval(() => {
+    const day = new Date().toDateString();
+    if (day !== lastDay && !store.loadingRecs) {
+      lastDay = day;
+      store.refreshRecommendations();
+    }
+  }, 60_000);
 });
+onUnmounted(() => window.clearInterval(dailyTimer));
 
 async function submitNewPlaylist() {
   if (!newPlaylistName.value.trim()) return;
@@ -195,7 +212,7 @@ function playAll(tracks: typeof recTracks.value) {
             </button>
 
             <button
-              @click="store.activeView = 'recent'"
+              @click="store.activeView = 'recent'; store.refreshLibrary()"
               class="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 transition-colors cursor-pointer"
               :class="
                 store.activeView === 'recent'
@@ -412,11 +429,11 @@ function playAll(tracks: typeof recTracks.value) {
                   Hi，今日为你推荐
                 </h1>
                 <p class="text-xs text-[var(--lm-text-secondary)] mt-1">
-                  纯端侧行为画像 + 声学特征相似度 + B 站关联音乐图谱，零云端追踪
+                  从音乐厂牌投稿中，按你的收藏和听歌偏好挑选
                 </p>
               </div>
               <button
-                @click="store.refreshRecommendations()"
+                @click="store.feedback('refresh')" :disabled="store.loadingRecs"
                 class="px-3.5 py-1.5 rounded-full bg-[var(--lm-surface)] hover:bg-[var(--lm-surface-hover)] border border-[var(--lm-border)] text-xs flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': store.loadingRecs }" />
@@ -511,7 +528,35 @@ function playAll(tracks: typeof recTracks.value) {
                   <Play class="w-3.5 h-3.5 fill-current" /> 播放全部
                 </button>
               </div>
-              <TrackTable :tracks="recTracks" :reasons="recReasons" :show-dislike="true" />
+              <div v-if="store.feedbackHistory.length" class="text-xs text-[var(--lm-text-secondary)]">
+                <details>
+                  <summary class="cursor-pointer">管理推荐反馈（{{ store.feedbackHistory.length }}）</summary>
+                  <div class="max-h-40 overflow-auto mt-2">
+                    <div
+                      v-for="item in store.feedbackHistory"
+                      :key="item.track_id"
+                      class="flex items-center gap-3 py-1"
+                    >
+                      <span class="px-1.5 py-0.5 rounded bg-[var(--lm-surface-hover)] text-[10px] shrink-0">
+                        {{ FEEDBACK_ACTION_LABELS[item.action] ?? item.action }}
+                      </span>
+                      <span class="truncate">
+                        {{ item.title }}<template v-if="item.artist && item.artist !== '未知歌手'"> · {{ item.artist }}</template>
+                      </span>
+                      <button
+                        class="text-[var(--lm-accent)] shrink-0 cursor-pointer"
+                        @click="store.feedback('undo', { id: item.track_id, title: item.title })"
+                      >
+                        撤销
+                      </button>
+                    </div>
+                  </div>
+                </details>
+              </div>
+              <p v-if="!recTracks.length" class="text-sm text-[var(--lm-text-secondary)]">
+                {{ store.loadingRecs ? "正在同步音乐账号，首次加载可能需要几秒…" : "暂时没有符合条件的曲目，请稍后点「换一批」重试。" }}
+              </p>
+              <TrackTable v-else :tracks="recTracks" :reasons="recReasons" :show-dislike="true" />
             </div>
           </div>
 
@@ -679,6 +724,11 @@ function playAll(tracks: typeof recTracks.value) {
               >
                 <Play class="w-3.5 h-3.5 fill-current" /> 播放全部
               </button>
+            </div>
+            <div class="flex gap-2 flex-wrap text-xs">
+              <span v-for="[tag] in store.tasteSummary?.top_tags" :key="tag"
+                class="rounded-full px-3 py-1 bg-[var(--lm-accent-soft)] text-[var(--lm-accent)]">{{ tag }}</span>
+              <span v-if="!store.tasteSummary?.top_tags.length">收藏或听完几首歌后，这里会显示你的音乐偏好。</span>
             </div>
             <TrackTable :tracks="store.recentTracks" />
           </div>

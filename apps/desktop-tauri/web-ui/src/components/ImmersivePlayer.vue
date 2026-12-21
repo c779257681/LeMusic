@@ -140,10 +140,14 @@ function seekToLyric(lineTimeMs: number) {
             class="flex-1 overflow-y-auto pr-4 space-y-5 py-24"
           >
             <div
-              v-if="lyricLines.length === 0"
+              v-if="lyricLines.length === 0 && track.lyric_content"
+              class="whitespace-pre-wrap leading-loose text-white/85"
+            >{{ track.lyric_content }}</div>
+            <div
+              v-else-if="lyricLines.length === 0"
               class="text-white/55 text-base py-12"
             >
-              暂无同步歌词（纯音乐或尚未匹配到公开 LRC，可在右侧 AI 面板微调歌名重新识别）
+              暂无歌词，可在识别面板校正歌名和歌手后重试
             </div>
             <div
               v-for="(line, i) in lyricLines"

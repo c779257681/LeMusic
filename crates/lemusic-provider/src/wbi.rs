@@ -30,6 +30,28 @@ impl WbiKeys {
         out
     }
 
+    pub fn sign_query_string(&self, mut params: Vec<(String, String)>) -> String {
+        let wts = Utc::now().timestamp().to_string();
+        params.push(("wts".to_string(), wts));
+        params.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let query = params
+            .iter()
+            .map(|(k, v)| {
+                let filtered: String = v
+                    .chars()
+                    .filter(|c| !matches!(c, '!' | '\'' | '(' | ')' | '*'))
+                    .collect();
+                format!("{}={}", percent_encode(k), percent_encode(&filtered))
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let mixin = self.mixin_key();
+        let w_rid = format!("{:x}", md5::compute(format!("{query}{mixin}")));
+        format!("{query}&w_rid={w_rid}")
+    }
+
     pub fn sign_params(&self, mut params: Vec<(String, String)>) -> Vec<(String, String)> {
         let wts = Utc::now().timestamp().to_string();
         params.push(("wts".to_string(), wts));

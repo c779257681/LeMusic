@@ -40,7 +40,7 @@ pub fn clean_bili_title(origin_title: &str, uploader: &str) -> (String, String) 
     if let Some(book_title) = extracted_book {
         // Strip trailing/standalone Bilibili noise words outside 《...》 before extracting artist
         let suffix_re = Regex::new(
-            r"(?i)(?:官方\s*mv|official\s*mv|mv|pv|纯享版|纯享|完整版|无损音质|无损|高音质|动态歌词|歌词版|现场版|live版|翻唱版|翻唱|hi-?res|4k|8k|60帧|flac)"
+            r"(?i)(?:官方\s*mv|official\s*mv|mv|pv|纯享版|纯享|完整版|超高音质|无损音质|无损|高音质|动态歌词|歌词版|现场版|live版|翻唱版|翻唱|hi-?res|4k|8k|60帧|flac)"
         )
         .unwrap();
         let remainder = book_re.replace_all(&s, " ").to_string();
@@ -64,14 +64,14 @@ pub fn clean_bili_title(origin_title: &str, uploader: &str) -> (String, String) 
             let l = left.trim();
             let r = right.trim();
             if !l.is_empty() && !r.is_empty() {
-                // If left matches uploader closely, left is artist; otherwise heuristically pick shorter as artist
+                // If left matches uploader closely, left is artist; otherwise try Artist - Title first
                 if !uploader.is_empty() && (l.eq_ignore_ascii_case(uploader) || uploader.contains(l)) {
                     return (r.to_string(), l.to_string());
                 }
                 if !uploader.is_empty() && (r.eq_ignore_ascii_case(uploader) || uploader.contains(r)) {
                     return (l.to_string(), r.to_string());
                 }
-                return (l.to_string(), r.to_string());
+                return (r.to_string(), l.to_string());
             }
         }
     }
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn test_clean_dash_title() {
         let (title, artist) = clean_bili_title("【翻唱】YOASOBI - 夜に駆ける (高音质完整版)", "某翻唱UP");
-        assert_eq!(title, "YOASOBI");
-        assert_eq!(artist, "夜に駆ける");
+        assert_eq!(artist, "YOASOBI");
+        assert_eq!(title, "夜に駆ける");
     }
 }

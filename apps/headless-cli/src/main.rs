@@ -67,6 +67,41 @@ async fn main() {
                 }
             }
         }
+        Some("ranking") => {
+            let rid = args.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(3);
+            match core.get_music_ranking(rid).await {
+                Ok(tracks) => {
+                    println!("音乐馆 rid={rid} 共加载 {} 首:", tracks.len());
+                    for (i, t) in tracks.iter().take(6).enumerate() {
+                        println!(
+                            "  {}. [{}] {} - {} ({}s)",
+                            i + 1,
+                            t.bvid.as_deref().unwrap_or("-"),
+                            t.title,
+                            t.artist,
+                            t.total_dur_ms / 1000
+                        );
+                    }
+                }
+                Err(e) => eprintln!("加载榜单失败: {e}"),
+            }
+        }
+        Some("recommend") => match core.get_daily_recommendations(10, None).await {
+            Ok(recs) => {
+                println!("今日推荐共加载 {} 首:", recs.len());
+                for (i, r) in recs.iter().take(6).enumerate() {
+                    println!(
+                        "  {}. [{}] {} - {} ({})",
+                        i + 1,
+                        r.track.bvid.as_deref().unwrap_or("-"),
+                        r.track.title,
+                        r.track.artist,
+                        r.reason
+                    );
+                }
+            }
+            Err(e) => eprintln!("加载推荐失败: {e}"),
+        },
         _ => {
             println!("LeMusic Headless CLI (验证核心与界面 100% 松耦合)");
             println!("用法:");

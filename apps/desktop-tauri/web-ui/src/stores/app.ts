@@ -14,6 +14,7 @@ import type {
   Playlist,
   PlaylistDetail,
   RecognitionResult,
+  RecommendationFeedbackEntry,
   RecommendationItem,
   TasteProfileSummary,
   Track,
@@ -125,6 +126,7 @@ export const useAppStore = defineStore("app", () => {
       }
       recentTracks.value = await transport.getRecentTracks(100);
       tasteSummary.value = await transport.getTasteSummary();
+      feedbackHistory.value = await transport.listRecommendationFeedback();
     } catch (e) {
       console.error(e);
     }
@@ -142,10 +144,43 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  const feedbackHistory = ref<RecommendationFeedbackEntry[]>([]);
+  async function feedback(action: string, track?: Pick<Track, "id" | "title">) {
+    if (loadingRecs.value) return;
+    loadingRecs.value = true;
+    try {
+      await transport.dispatch(
+        action === "dislike" && track
+          ? { type: "dislike_track", payload: { track_id: track.id } }
+          : { type: "recommendation_feedback", payload: { track_id: track?.id ?? "", action } }
+      );
+      if (action === "refresh") {
+        const previous = new Set(recommendations.value.map((r) => r.track.id));
+        const next = await transport.getDailyRecommendations(30, null);
+        const added = next.filter((r) => !previous.has(r.track.id)).length;
+        recommendations.value = next;
+        if (added) {
+          pushToast("success", `已换入 ${added} 首歌曲`);
+        } else {
+          pushToast(
+            "info",
+            next.length > 1 ? "暂无其他符合条件的歌曲，已调整顺序" : "暂无其他符合条件的歌曲"
+          );
+        }
+      } else {
+        await Promise.all([refreshRecommendations(), refreshLibrary()]);
+      }
+    } catch (err) {
+      pushToast("error", String(err));
+    } finally {
+      loadingRecs.value = false;
+    }
+  }
+
   async function refreshRecommendations(seedBvid?: string | null) {
     loadingRecs.value = true;
     try {
-      recommendations.value = await transport.getDailyRecommendations(24, seedBvid);
+      recommendations.value = await transport.getDailyRecommendations(30, seedBvid);
     } catch (e) {
       pushToast("warning", `拉取推荐失败：${String(e)}`);
     } finally {
@@ -326,6 +361,8 @@ export const useAppStore = defineStore("app", () => {
     dispatch,
     refreshLibrary,
     refreshBiliFavs,
+    feedbackHistory,
+    feedback,
     refreshRecommendations,
     refreshRanking,
     runSearch,

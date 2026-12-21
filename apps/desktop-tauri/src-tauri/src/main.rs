@@ -6,7 +6,8 @@ use lemusic_core::LeMusicCore;
 use lemusic_domain::{
     AppCommand, AppSettings, AudioDeviceInfo, AuthState, BiliFavFolder, CacheStats, CoreEvent,
     EventSink, ImportJob, ImportJobItem, PlayerSnapshot, Playlist, PlaylistDetail,
-    QrLoginPollResult, QrLoginSession, RecommendationItem, TasteProfileSummary, Track,
+    QrLoginPollResult, QrLoginSession, RecommendationFeedbackEntry, RecommendationItem,
+    TasteProfileSummary, Track,
 };
 use lemusic_platform_win::create_windows_adapters;
 use tauri::menu::{Menu, MenuItem};
@@ -126,6 +127,13 @@ fn get_recent_tracks(state: State<'_, AppState>, limit: usize) -> CmdResult<Vec<
 #[tauri::command]
 fn get_taste_summary(state: State<'_, AppState>) -> CmdResult<TasteProfileSummary> {
     state.core.get_taste_summary().map_err(map_err)
+}
+
+#[tauri::command]
+fn list_recommendation_feedback(
+    state: State<'_, AppState>,
+) -> CmdResult<Vec<RecommendationFeedbackEntry>> {
+    state.core.list_recommendation_feedback().map_err(map_err)
 }
 
 #[tauri::command]
@@ -326,6 +334,7 @@ fn main() {
             get_playlist_detail,
             get_recent_tracks,
             get_taste_summary,
+            list_recommendation_feedback,
             list_import_jobs,
             list_import_job_items,
             list_audio_devices,

@@ -1,355 +1,513 @@
-use std::collections::{HashMap, HashSet};
-
+mod catalog;
+mod profile;
+mod tags;
+use catalog::Song;
+pub use catalog::{enrich, sync};
 use chrono::{Local, Timelike, Utc};
 use lemusic_domain::{
-    AnalysisStatus, BiliSearchCandidate, DomainResult, PlayEventType, RecommendationItem,
-    TasteProfileSummary, Track,
+    AnalysisStatus, DomainError, DomainResult, PlayEventType, RecommendationFeedbackEntry,
+    RecommendationItem, TasteProfileSummary, Track,
 };
-use lemusic_provider::{is_bili_music_tid, BiliProvider};
-use lemusic_recognizer::clean_bili_title;
+use lemusic_provider::BiliProvider;
 use lemusic_storage::{Storage, LIKED_PLAYLIST_ID};
-use rand::seq::SliceRandom;
+use profile::{top, Feedback, Profile};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use tags::Tags;
 
 pub struct LocalRecommender;
-
-impl LocalRecommender {
-    /// Summarize local listening profile purely from local SQLite history
-    pub fn build_taste_summary(storage: &Storage) -> DomainResult<TasteProfileSummary> {
-        let events = storage.list_play_events(1000)?;
-        let tracks = storage.list_all_tracks(1000)?;
-        let track_map: HashMap<String, Track> =
-            tracks.into_iter().map(|t| (t.id.clone(), t)).collect();
-
-        let now = Utc::now().timestamp();
-        let mut artist_scores: HashMap<String, f32> = HashMap::new();
-        let mut hour_counts = [0usize; 24];
-        let mut total_ms = 0u64;
-
-        for ev in &events {
-            total_ms += ev.listen_ms;
-            hour_counts[(ev.hour_of_day as usize).min(23)] += 1;
-
-            let age_days = ((now - ev.played_at).max(0) as f32) / 86_400.0;
-            let decay = 0.5f32.powf(age_days / 30.0); // 30-day half-life
-            let weight = match ev.event_type {
-                PlayEventType::Like => 5.0,
-                PlayEventType::Repeat => 3.5,
-                PlayEventType::Complete => 2.0 * ev.completion_rate.clamp(0.4, 1.0),
-                PlayEventType::Skip => -1.5,
-                PlayEventType::Dislike => -10.0,
-            };
-
-            if let Some(t) = track_map.get(&ev.track_id) {
-                *artist_scores.entry(t.artist.clone()).or_insert(0.0) += weight * decay;
+fn key(t: &Track) -> String {
+    let mut title = t.title.to_lowercase();
+    for noise in [
+        "(live)",
+        "（live）",
+        "现场版",
+        "官方mv",
+        "歌词版",
+        "音源版",
+        "(remix)",
+        "official audio",
+        "official music video",
+    ] {
+        title = title.replace(noise, "");
+    }
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    format!("{}:{}", norm(catalog::primary_artist(&t.artist)), norm(&title))
+}
+fn smooth_pos(v: f32, confidence: f32) -> f32 {
+    if v > 0.0 {
+        v * confidence
+    } else {
+        v
+    }
+}
+fn resolve_track_label(db: &Storage, id: &str) -> DomainResult<(String, String)> {
+    if let Some(song) = db.rec_get::<Song>("songs", id)? {
+        return Ok((song.track.title, song.track.artist));
+    }
+    if let Some(track) = db.get_track(id)? {
+        return Ok((track.title, track.artist));
+    }
+    if let Some(prev) = db.rec_get::<Feedback>("feedback", id)? {
+        if !prev.title.is_empty() {
+            return Ok((prev.title, prev.artist));
+        }
+    }
+    Ok((String::new(), String::new()))
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Daily {
+    day: String,
+    ids: Vec<String>,
+    seen: HashMap<String, i64>,
+    generation: u64,
+    #[serde(default)]
+    catalog_size: usize,
+    #[serde(default)]
+    refresh_pending: bool,
+}
+struct Ranked {
+    item: RecommendationItem,
+    group: usize,
+    key: String,
+}
+fn choose(
+    mut ranked: Vec<Ranked>,
+    count: usize,
+    fm: bool,
+    last: Option<&str>,
+    previous: &HashSet<String>,
+) -> Vec<RecommendationItem> {
+    ranked.sort_by(|a, b| b.item.score.total_cmp(&a.item.score));
+    let mut used = HashSet::new();
+    ranked.retain(|r| used.insert(r.key.clone()));
+    // With only one or two batches, spread artists across both lists so the
+    // next refresh can still respect the three-song cap without repeats.
+    let balance = !fm && ranked.len() <= count.saturating_mul(2);
+    // Exhaust alternatives before relaxing the previous-batch exclusion.
+    let (mut ranked, mut repeats): (Vec<_>, Vec<_>) =
+        ranked.into_iter().partition(|r| !previous.contains(&r.key));
+    let mut out = vec![];
+    let mut artists = HashMap::new();
+    let mut prev = last.map(catalog::primary_artist).unwrap_or_default().to_owned();
+    let mut quota = [12, 6, 5, 3, 2, 2];
+    while out.len() < count {
+        let mut choice = None;
+        for pass in 0..if balance { 12 } else { 4 } {
+            let artist_cap = if balance { 1 + pass / 4 } else { 3 };
+            choice = ranked.iter().position(|r| {
+                let a = catalog::primary_artist(&r.item.track.artist);
+                let known = catalog::known(a);
+                (!known
+                    || (pass % 4 >= 2 || a != prev)
+                        && (fm || artists.get(a).copied().unwrap_or(0) < artist_cap))
+                    && (fm || pass % 2 == 1 || quota[r.group] > 0)
+            });
+            if choice.is_some() {
+                break;
             }
         }
-
-        let mut top_artists: Vec<(String, f32)> = artist_scores
-            .into_iter()
-            .filter(|(_, s)| *s > 0.2)
-            .collect();
-        top_artists.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        top_artists.truncate(8);
-
-        let peak_hour = hour_counts
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, &c)| c)
-            .map(|(h, _)| h as u8)
-            .unwrap_or_else(|| Local::now().hour() as u8);
-
-        let liked_count = storage
-            .get_playlist_detail(LIKED_PLAYLIST_ID)
-            .map(|d| d.tracks.len())
-            .unwrap_or(0);
-
+        let Some(i) = choice else {
+            if repeats.is_empty() {
+                break;
+            }
+            ranked = std::mem::take(&mut repeats);
+            continue;
+        };
+        let r = ranked.remove(i);
+        quota[r.group] -= 1;
+        prev = catalog::primary_artist(&r.item.track.artist).to_owned();
+        *artists.entry(prev.clone()).or_insert(0) += 1;
+        out.push(r.item);
+    }
+    out
+}
+impl LocalRecommender {
+    pub fn build_taste_summary(db: &Storage) -> DomainResult<TasteProfileSummary> {
+        let p = Profile::load(db)?;
+        let peak_hour = if p.plays == 0 {
+            Local::now().hour() as u8
+        } else {
+            p.hours
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, n)| **n)
+                .unwrap()
+                .0 as u8
+        };
         Ok(TasteProfileSummary {
-            total_plays: events.len(),
-            total_listen_minutes: total_ms / 60_000,
-            top_artists,
-            top_tags: vec![
-                ("纯音乐 / 翻唱".into(), 0.85),
-                ("ACG / 流行".into(), 0.78),
-                ("Live 现场".into(), 0.62),
-            ],
+            total_plays: p.plays,
+            total_listen_minutes: p.total / 60000,
+            top_artists: top(p.artists),
+            top_tags: top(p.long),
             peak_hour,
-            liked_count,
+            liked_count: p.liked.len(),
         })
     }
-
-    /// Generate Daily 30 / Private FM recommendations purely client-side:
-    /// 4-way recall (Bili Related + Top Artists + Music Ranking + Forgotten Favorites) + local rerank & scattering
-    pub async fn generate_recommendations(
-        storage: &Storage,
-        provider: &BiliProvider,
-        count: usize,
-        seed_bvid: Option<&str>,
-    ) -> DomainResult<Vec<RecommendationItem>> {
-        let events = storage.list_play_events(500)?;
-        let all_tracks = storage.list_all_tracks(500)?;
-        let liked = storage
-            .get_playlist_detail(LIKED_PLAYLIST_ID)
-            .map(|d| d.tracks)
-            .unwrap_or_default();
-
-        let now = Utc::now().timestamp();
-        let mut disliked_ids: HashSet<String> = HashSet::new();
-        let mut recent_ids: HashSet<String> = HashSet::new();
-        let mut artist_pref: HashMap<String, f32> = HashMap::new();
-        let mut track_map: HashMap<String, Track> = HashMap::new();
-        for t in &all_tracks {
-            track_map.insert(t.id.clone(), t.clone());
-        }
-        for t in &liked {
-            track_map.insert(t.id.clone(), t.clone());
-            *artist_pref.entry(t.artist.clone()).or_insert(0.0) += 4.0;
-        }
-
-        // Compute weighted user acoustic center vector (32-dim) from liked/high-engagement tracks
-        let mut center_emb = vec![0.0f32; 32];
-        let mut emb_weight_sum = 0.0f32;
-
-        for (idx, ev) in events.iter().enumerate() {
-            if idx < 25 {
-                recent_ids.insert(ev.track_id.clone());
-            }
-            if ev.event_type == PlayEventType::Dislike {
-                disliked_ids.insert(ev.track_id.clone());
-            }
-            let age_days = ((now - ev.played_at).max(0) as f32) / 86_400.0;
-            let decay = 0.5f32.powf(age_days / 30.0);
-            let w = match ev.event_type {
-                PlayEventType::Like => 5.0,
-                PlayEventType::Repeat => 3.5,
-                PlayEventType::Complete => 2.0 * ev.completion_rate,
-                PlayEventType::Skip => -1.5,
-                PlayEventType::Dislike => -10.0,
-            } * decay;
-
-            if let Some(t) = track_map.get(&ev.track_id) {
-                *artist_pref.entry(t.artist.clone()).or_insert(0.0) += w;
-                if w > 0.5 {
-                    if let Some(emb) = &t.audio_embedding {
-                        if emb.len() == 32 {
-                            for i in 0..32 {
-                                center_emb[i] += emb[i] * w;
-                            }
-                            emb_weight_sum += w;
-                        }
-                    }
-                }
-            }
-        }
-        if emb_weight_sum > 1e-4 {
-            let norm = center_emb.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > 1e-6 {
-                for x in &mut center_emb {
-                    *x /= norm;
-                }
-            }
-        }
-
-        // Collect candidate pool: (BiliSearchCandidate, reason, source_tag, base_bonus)
-        let mut pool: Vec<(BiliSearchCandidate, String, String, f32)> = Vec::new();
-        let mut seen_bvids: HashSet<String> = HashSet::new();
-
-        // Recall 1: Bilibili Related Videos from seed or user's top tracks
-        let mut seeds: Vec<(String, String)> = Vec::new();
-        if let Some(sb) = seed_bvid {
-            seeds.push((sb.to_string(), "当前歌曲".to_string()));
-        } else {
-            for t in liked.iter().take(4) {
-                if let Some(bv) = &t.bvid {
-                    seeds.push((bv.clone(), t.title.clone()));
-                }
-            }
-            if seeds.is_empty() {
-                for t in all_tracks.iter().take(3) {
-                    if let Some(bv) = &t.bvid {
-                        seeds.push((bv.clone(), t.title.clone()));
-                    }
-                }
-            }
-        }
-
-        for (bv, seed_title) in seeds.into_iter().take(3) {
-            if let Ok(related) = provider.get_related_videos(&bv).await {
-                for cand in related {
-                    // Filter out non-music or unusually long/short videos
-                    if !is_likely_music_candidate(&cand) || seen_bvids.contains(&cand.bvid) {
-                        continue;
-                    }
-                    seen_bvids.insert(cand.bvid.clone());
-                    pool.push((
-                        cand,
-                        format!("与《{seed_title}》相似关联"),
-                        "相似关联".to_string(),
-                        26.0,
-                    ));
-                }
-            }
-        }
-
-        // Recall 2: Top Preferred Artists search
-        let mut sorted_artists: Vec<(String, f32)> = artist_pref
-            .iter()
-            .filter(|(a, s)| **s > 1.5 && !a.is_empty() && a.as_str() != "未知歌手")
-            .map(|(a, s)| (a.clone(), *s))
-            .collect();
-        sorted_artists.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        for (artist, _) in sorted_artists.into_iter().take(2) {
-            if let Ok(found) = provider.search_videos(&artist, true, "totalrank", 1).await {
-                for cand in found.into_iter().take(8) {
-                    if !is_likely_music_candidate(&cand) || seen_bvids.contains(&cand.bvid) {
-                        continue;
-                    }
-                    seen_bvids.insert(cand.bvid.clone());
-                    pool.push((
-                        cand,
-                        format!("因为你常听 {artist}"),
-                        "偏好艺人".to_string(),
-                        22.0,
-                    ));
-                }
-            }
-        }
-
-        // Recall 3: Bilibili Music Zone Ranking (cold-start & fresh discovery / 15% exploration)
-        if let Ok(ranking) = provider.get_music_ranking(3).await {
-            for cand in ranking {
-                if !is_likely_music_candidate(&cand) || seen_bvids.contains(&cand.bvid) {
-                    continue;
-                }
-                seen_bvids.insert(cand.bvid.clone());
-                pool.push((
-                    cand,
-                    "B 站音乐区高口碑热门".to_string(),
-                    "热门探索".to_string(),
-                    14.0,
-                ));
-            }
-        }
-
-        // Convert pool into scored RecommendationItems
-        let mut items: Vec<RecommendationItem> = Vec::new();
-        for (cand, reason, source_tag, base_bonus) in pool {
-            let track_id = format!("bili:{}:p1", cand.bvid);
-            if disliked_ids.contains(&track_id) {
+    pub fn list_feedback(db: &Storage) -> DomainResult<Vec<RecommendationFeedbackEntry>> {
+        let rows = db.rec_list::<Feedback>("feedback")?;
+        let mut seen_ids = HashSet::new();
+        let mut out = Vec::new();
+        for f in rows {
+            seen_ids.insert(f.id.clone());
+            if f.action == "undo" {
                 continue;
             }
-            let (clean_title, clean_artist) = clean_bili_title(&cand.title, &cand.uploader);
-            let mut score = base_bonus;
-
-            if is_bili_music_tid(cand.tid) {
-                score += 18.0;
+            let (title, artist) = if f.title.is_empty() {
+                let (t, a) = resolve_track_label(db, &f.id)?;
+                (if t.is_empty() { f.id.clone() } else { t }, a)
+            } else {
+                (f.title, f.artist)
+            };
+            out.push(RecommendationFeedbackEntry {
+                track_id: f.id,
+                action: f.action,
+                title,
+                artist,
+                updated_at: f.updated_at,
+            });
+        }
+        // Also surface legacy play_events dislikes that haven't been overridden or undone.
+        for track_id in db.disliked_tracks()? {
+            if seen_ids.contains(&track_id) {
+                continue;
             }
-            if let Some(&ap) = artist_pref.get(&clean_artist).or_else(|| artist_pref.get(&cand.uploader)) {
-                score += (ap * 2.5).clamp(-20.0, 25.0);
-            }
-            if recent_ids.contains(&track_id) {
-                score -= 18.0; // Fatigue penalty for recently played
-            }
-            // Popularity log quality signal
-            score += ((cand.play_count as f32 + 10.0).log10() * 3.0).clamp(0.0, 18.0);
-
-            // Acoustic embedding similarity if we already analyzed this track locally
-            if emb_weight_sum > 1e-4 {
-                if let Some(existing) = track_map.get(&track_id) {
-                    if let Some(emb) = &existing.audio_embedding {
-                        let sim = cosine_similarity(&center_emb, emb);
-                        score += sim * 20.0;
-                    }
+            let (t, a) = resolve_track_label(db, &track_id)?;
+            out.push(RecommendationFeedbackEntry {
+                title: if t.is_empty() { track_id.clone() } else { t },
+                artist: a,
+                track_id,
+                action: "dislike".into(),
+                updated_at: 0,
+            });
+        }
+        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.track_id.cmp(&b.track_id)));
+        Ok(out)
+    }
+    pub fn feedback(db: &Storage, id: &str, action: &str) -> DomainResult<()> {
+        if !matches!(
+            action,
+            "more" | "less" | "less_artist" | "dislike" | "undo" | "refresh"
+        ) {
+            return Err(DomainError::InvalidInput("未知推荐反馈".into()));
+        }
+        if action != "refresh" {
+            let (title, artist) = resolve_track_label(db, id)?;
+            db.rec_put(
+                "feedback",
+                id,
+                &Feedback {
+                    id: id.into(),
+                    action: action.into(),
+                    title,
+                    artist,
+                    updated_at: Utc::now().timestamp(),
+                },
+            )?;
+        }
+        let mut d = db.rec_get::<Daily>("daily", "state")?.unwrap_or_default();
+        d.refresh_pending = action == "refresh";
+        if d.refresh_pending {
+            d.generation += 1;
+        } else {
+            for k in &d.ids {
+                if let Some(s) = db.rec_get::<Song>("songs", k)? {
+                    d.seen.remove(&key(&s.track));
                 }
             }
-
-            let track = Track {
-                id: track_id,
-                source_id: format!("bili:{}", cand.bvid),
-                bvid: Some(cand.bvid.clone()),
-                cid: cand.cid,
-                part_index: 1,
-                title: clean_title,
-                origin_title: cand.title.clone(),
-                artist: clean_artist,
-                album: Some("B站音乐".into()),
-                cover_url: cand.cover_url.clone(),
-                total_dur_ms: cand.duration_ms,
-                trim_start_ms: 0,
-                trim_end_ms: cand.duration_ms,
-                loudness_lufs: None,
-                chromaprint: None,
-                audio_embedding: None,
-                lyric_content: None,
-                lyric_offset_ms: 0,
-                analysis_status: AnalysisStatus::Pending,
-                analysis_method: None,
-                quality_tier: None,
-                is_user_edited: false,
-                is_liked: liked.iter().any(|l| l.bvid.as_deref() == Some(&cand.bvid)),
-                is_invalid: false,
-                created_at: now,
+            d.ids.clear();
+        }
+        db.rec_put("daily", "state", &d)
+    }
+    pub async fn generate_recommendations(
+        db: &Storage,
+        p: &BiliProvider,
+        count: usize,
+        seed: Option<&str>,
+    ) -> DomainResult<Vec<RecommendationItem>> {
+        Self::generate(db, p, count, seed, false, &[]).await
+    }
+    pub async fn generate(
+        db: &Storage,
+        p: &BiliProvider,
+        count: usize,
+        seed: Option<&str>,
+        fm: bool,
+        exclude: &[Track],
+    ) -> DomainResult<Vec<RecommendationItem>> {
+        let mut songs = db.rec_list::<Song>("songs")?;
+        if songs.is_empty() {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(15), sync(db, p, false)).await;
+            songs = db.rec_list("songs")?;
+        }
+        if songs.is_empty() {
+            return Err(DomainError::NotFound(
+                "音乐账号曲库暂时为空，请稍后刷新或登录 B 站重试".into(),
+            ));
+        }
+        Self::rank(db, songs, count, seed, fm, exclude)
+    }
+    fn rank(
+        db: &Storage,
+        songs: Vec<Song>,
+        count: usize,
+        seed: Option<&str>,
+        fm: bool,
+        exclude: &[Track],
+    ) -> DomainResult<Vec<RecommendationItem>> {
+        Self::rank_at_hour(db, songs, count, seed, fm, exclude, Local::now().hour() as u8)
+    }
+    fn rank_at_hour(
+        db: &Storage,
+        songs: Vec<Song>,
+        count: usize,
+        seed: Option<&str>,
+        fm: bool,
+        exclude: &[Track],
+        hour: u8,
+    ) -> DomainResult<Vec<RecommendationItem>> {
+        let p = Profile::load(db)?;
+        let allowed = catalog::allowed(db)?;
+        let now = Utc::now().timestamp();
+        let day = Local::now().date_naive().to_string();
+        let mut daily = db.rec_get::<Daily>("daily", "state")?.unwrap_or_default();
+        if daily.day != day && !daily.refresh_pending {
+            daily.ids.clear();
+            daily.generation = 0;
+        }
+        daily.day = day;
+        daily.seen.retain(|_, ts| now - *ts < 7 * 86400);
+        let idf = tags::idf_weights(songs.iter().map(|s| &s.tags));
+        // Weak-profile smoothing: damp sparse positive implicit history while preserving
+        // immediate negative skip/feedback responsiveness.
+        let confidence = (0.35 + 0.65 * (p.evidence / 5.0).min(1.0)).clamp(0.35, 1.0);
+        let slot = profile::time_slot(hour);
+        let slot_conf = (p.slot_plays[slot] as f32 / 5.0).min(1.0);
+        let anchor = songs
+            .iter()
+            .find(|s| seed.is_some() && s.track.bvid.as_deref() == seed);
+        let last = exclude.last().map(|t| t.artist.as_str());
+        let blocked: HashSet<_> = exclude.iter().map(key).collect();
+        let recent: HashMap<_, _> = p
+            .recent
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| p.tracks.get(id).map(|t| (key(t), i)))
+            .collect();
+        let mut ranked = vec![];
+        let mut cache = HashMap::new();
+        for s in &songs {
+            let t = &s.track;
+            let k = key(t);
+            if !allowed.contains_key(&s.mid)
+                || p.blocked.contains(&t.id)
+                || p.blocked.contains(&k)
+                || blocked.contains(&k)
+                || p.tracks.get(&t.id).is_some_and(|t| t.is_invalid)
+            {
+                continue;
+            }
+            let mut track = t.clone();
+            track.is_liked = p.liked.contains(&t.id);
+            let primary_artist = catalog::primary_artist(&t.artist);
+            let artist_raw = p.artists.get(primary_artist).copied().unwrap_or_default();
+            let artist = smooth_pos((artist_raw / 12.0).tanh(), confidence);
+            let long = smooth_pos(tags::weighted_affinity(&s.tags, &p.long, &idf), confidence);
+            let week = smooth_pos(tags::weighted_affinity(&s.tags, &p.week, &idf), confidence);
+            let session = tags::weighted_affinity(&s.tags, &p.session, &idf);
+            let similar = anchor.map_or(0.0, |a| tags::weighted_affinity(&s.tags, &a.tags, &idf));
+            let timeslot = smooth_pos(
+                slot_conf * tags::weighted_affinity(&s.tags, &p.slot_tags[slot], &idf),
+                confidence,
+            );
+            // Resolve acoustic similarity: direct track embedding -> artist acoustic centroid -> None.
+            let audio_opt: Option<f32> = if p.audio.is_empty() {
+                None
+            } else if let Some(emb) = p
+                .tracks
+                .get(&t.id)
+                .and_then(|tr| tr.audio_embedding.as_deref())
+            {
+                Some(cosine_similarity(emb, &p.audio))
+            } else if catalog::known(primary_artist) {
+                p.artist_audio
+                    .get(primary_artist)
+                    .map(|emb| cosine_similarity(emb, &p.audio) * 0.75)
+            } else {
+                None
             };
-
-            items.push(RecommendationItem {
+            let fresh = s.posted > 0 && now - s.posted < 30 * 86400;
+            let group = if track.is_liked {
+                4
+            } else if fresh {
+                3
+            } else if artist > 0.2 {
+                1
+            } else if long > 0.35 || week > 0.35 || timeslot > 0.35 {
+                0
+            } else if long > 0.0 || week > 0.0 || timeslot > 0.0 {
+                2
+            } else {
+                5
+            };
+            // Renormalize non-audio preference weights when audio_embedding is unavailable
+            // so unplayed/unanalyzed new tracks are never structurally penalized.
+            let renorm = if audio_opt.is_some() { 1.0 } else { 100.0 / 90.0 };
+            let audio_val = audio_opt.unwrap_or(0.0);
+            let (mut score, artist_c, tag_c, timeslot_c, seed_c, audio_c) = if fm {
+                let seed_c = 30.0 * similar * renorm;
+                let session_c = 25.0 * session * renorm;
+                let long_c = 15.0 * long * renorm;
+                let week_c = 10.0 * week * renorm;
+                let artist_c = 10.0 * artist * renorm;
+                let audio_c = 10.0 * audio_val;
+                let total = seed_c + session_c + long_c + week_c + artist_c + audio_c;
+                let tag_c = session_c.max(0.0) + long_c.max(0.0) + week_c.max(0.0);
+                (total, artist_c, tag_c, 0.0, seed_c, audio_c)
+            } else {
+                let long_c = 35.0 * long * renorm;
+                let week_c = 20.0 * week * renorm;
+                let artist_c = 25.0 * artist * renorm;
+                let timeslot_c = 10.0 * timeslot * renorm;
+                let seed_c = 10.0 * similar;
+                let audio_c = 10.0 * audio_val;
+                let total = long_c + week_c + artist_c + timeslot_c + seed_c + audio_c;
+                let tag_c = long_c.max(0.0) + week_c.max(0.0);
+                (total, artist_c, tag_c, timeslot_c, seed_c, audio_c)
+            };
+            let salt = if fm {
+                now as u64 / 30
+            } else {
+                daily.generation
+            };
+            let jitter = daily
+                .day
+                .bytes()
+                .chain(t.id.bytes())
+                .fold(salt, |hash, b| hash.wrapping_mul(16777619) ^ b as u64);
+            score += (jitter % 997) as f32 / 200.0 + (s.plays as f32 + 1.0).log10().min(7.0);
+            if fresh {
+                score += 3.0;
+            }
+            if let Some(i) = recent.get(&k) {
+                score -= if fm {
+                    300.0 - *i as f32
+                } else {
+                    55.0 - *i as f32 * 0.4
+                };
+            }
+            if !fm && daily.seen.contains_key(&k) {
+                score -= 200.0;
+            }
+            if ["现场", "混音"].iter().any(|tag| {
+                s.tags.contains_key(*tag) && p.long.get(*tag).copied().unwrap_or_default() <= 0.0
+            }) {
+                score -= 20.0;
+            }
+            // Dynamically attribute recommendation reason to the highest positive contributor.
+            let matched_tag = tags::dominant_tag(&s.tags, &p.long, &idf)
+                .or_else(|| tags::dominant_tag(&s.tags, &p.week, &idf))
+                .or_else(|| tags::dominant_tag(&s.tags, &p.session, &idf));
+            let mut best_reason: Option<(f32, String)> = None;
+            let mut consider = |contrib: f32, msg: String| {
+                if best_reason.as_ref().is_none_or(|(best, _)| contrib > *best) {
+                    best_reason = Some((contrib, msg));
+                }
+            };
+            if catalog::known(primary_artist) && artist_c > 3.0 {
+                consider(artist_c, format!("你喜欢的歌手 · {}", t.artist));
+            }
+            if let Some((tag, _)) = matched_tag {
+                if tag_c > 2.0 {
+                    consider(tag_c, format!("符合你的「{tag}」偏好"));
+                }
+            }
+            if !fm && timeslot_c > 2.5 {
+                consider(
+                    timeslot_c,
+                    format!("适合{}时段的氛围偏好", profile::time_slot_label(slot)),
+                );
+            }
+            if seed_c > 4.0 {
+                consider(seed_c, "与当前播放曲目风格相近".into());
+            }
+            if audio_c > 2.5 {
+                consider(audio_c, "听感与你常听曲目相似".into());
+            }
+            if fresh {
+                consider(3.0, "近期投稿".into());
+            }
+            if track.is_liked {
+                consider(2.5, "收藏回顾".into());
+            }
+            let reason = best_reason
+                .map(|(_, msg)| msg)
+                .unwrap_or_else(|| "探索音乐厂牌曲库".into());
+            let item = RecommendationItem {
                 track,
                 score,
                 reason,
-                source_tag,
+                source_tag: allowed[&s.mid].into(),
+            };
+            if !fm && daily.ids.contains(&t.id) {
+                cache.insert(t.id.clone(), item.clone());
+            }
+            ranked.push(Ranked {
+                item,
+                group,
+                key: k,
             });
         }
-
-        // Recall 4: Forgotten Local Favorites (up to 15% of final list)
-        let mut forgotten: Vec<Track> = liked
-            .into_iter()
-            .filter(|t| !recent_ids.contains(&t.id) && !disliked_ids.contains(&t.id))
-            .collect();
-        forgotten.shuffle(&mut rand::thread_rng());
-        for t in forgotten.into_iter().take((count / 6).max(1)) {
-            if !items.iter().any(|i| i.track.id == t.id) {
-                items.push(RecommendationItem {
-                    track: t,
-                    score: 52.0,
-                    reason: "曲库遗珠 · 好久没听这首了".to_string(),
-                    source_tag: "遗珠唤醒".to_string(),
-                });
-            }
+        if !fm
+            && seed.is_none()
+            && !daily.refresh_pending
+            && cache.len() == daily.ids.len()
+            && (cache.len() >= count || daily.catalog_size == songs.len())
+            && !cache.is_empty()
+        {
+            return Ok(daily
+                .ids
+                .iter()
+                .take(count)
+                .filter_map(|id| cache.remove(id))
+                .collect());
         }
-
-        // Sort descending + slight jitter for freshness on refresh
-        items.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        // Diversity scattering: avoid consecutive tracks from the exact same artist/uploader
-        let scattered = scatter_by_artist(items, count);
-        Ok(scattered)
+        let mut previous = HashSet::new();
+        if !fm && seed.is_none() && daily.refresh_pending {
+            previous.extend(cache.values().map(|r| key(&r.track)));
+        }
+        let mut list = choose(
+            ranked,
+            if fm { count } else { 30.max(count) },
+            fm,
+            last,
+            &previous,
+        );
+        if !fm && seed.is_none() {
+            if daily.refresh_pending
+                && list.len() > 1
+                && daily.ids.first() == Some(&list[0].track.id)
+                && list.iter().all(|r| previous.contains(&key(&r.track)))
+            {
+                list.rotate_left(1);
+            }
+            daily.refresh_pending = false;
+            daily.catalog_size = songs.len();
+            daily.ids = list.iter().map(|r| r.track.id.clone()).collect();
+            for r in &list {
+                daily.seen.insert(key(&r.track), now);
+            }
+            db.rec_put("daily", "state", &daily)?;
+        }
+        Ok(list.into_iter().take(count).collect())
     }
 }
-
-fn is_likely_music_candidate(c: &BiliSearchCandidate) -> bool {
-    // Duration between 45s and 15 minutes
-    if c.duration_ms < 45_000 || c.duration_ms > 900_000 {
-        return false;
-    }
-    let tl = c.title.to_lowercase();
-    let bad = ["教程", "教学", "扒谱", "reaction", "盘点", "解说", "测评", "开箱", "鬼畜"];
-    if bad.iter().any(|k| tl.contains(k)) {
-        return false;
-    }
-    is_bili_music_tid(c.tid)
-        || tl.contains("歌")
-        || tl.contains("翻唱")
-        || tl.contains("mv")
-        || tl.contains("live")
-        || tl.contains("纯享")
-        || tl.contains("音乐")
-        || tl.contains("演奏")
-        || tl.contains("《")
-}
-
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -364,15 +522,5 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-fn scatter_by_artist(mut items: Vec<RecommendationItem>, limit: usize) -> Vec<RecommendationItem> {
-    let mut out: Vec<RecommendationItem> = Vec::with_capacity(limit.min(items.len()));
-    while out.len() < limit && !items.is_empty() {
-        let last_artist = out.last().map(|i| i.track.artist.as_str()).unwrap_or("");
-        let pick_idx = items
-            .iter()
-            .position(|it| it.track.artist != last_artist)
-            .unwrap_or(0);
-        out.push(items.remove(pick_idx));
-    }
-    out
-}
+#[cfg(test)]
+mod tests;

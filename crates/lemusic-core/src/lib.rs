@@ -1,7 +1,9 @@
+mod lyrics;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Local, Timelike, Utc};
 use lemusic_audio::{decode_audio_bytes, AudioEngine, DecodedAudio};
@@ -10,11 +12,11 @@ use lemusic_domain::{
     BiliSearchCandidate, CacheStats, CoreEvent, DomainError, DomainResult, EventSink, ImportJob,
     ImportJobItem, ImportMatchStatus, ImportPreference, MediaKeyAction, PlatformAdapters,
     PlayEvent, PlayEventType, PlaybackStatus, PlayerSnapshot, Playlist, PlaylistDetail,
-    QrLoginPollResult, QrLoginSession, QualityTier, RecommendationItem, RepeatMode,
-    TasteProfileSummary, Track,
+    QrLoginPollResult, QrLoginSession, QualityTier, RecommendationFeedbackEntry, RecommendationItem,
+    RepeatMode, TasteProfileSummary, Track,
 };
 use lemusic_importer::{match_track_on_bilibili, parse_external_input};
-use lemusic_provider::{extract_bvid, extract_fav_media_id, fetch_public_lyrics, BiliProvider};
+use lemusic_provider::{extract_bvid, extract_fav_media_id, BiliProvider};
 use lemusic_recognizer::{active_lyric_line, clean_bili_title, MusicRecognizer};
 use lemusic_recommender::LocalRecommender;
 use lemusic_storage::Storage;
@@ -38,6 +40,8 @@ struct CorePlaybackState {
     last_recognition_segments: Vec<lemusic_domain::MusicSegment>,
     is_private_fm: bool,
     play_started_at_ms: u64,
+    accumulated_listen_ms: u64,
+    last_listen_instant: Option<Instant>,
 }
 
 impl Default for CorePlaybackState {
@@ -57,7 +61,38 @@ impl Default for CorePlaybackState {
             last_recognition_segments: Vec::new(),
             is_private_fm: false,
             play_started_at_ms: 0,
+            accumulated_listen_ms: 0,
+            last_listen_instant: None,
         }
+    }
+}
+
+impl CorePlaybackState {
+    fn flush_listen_elapsed(&mut self, now: Instant) {
+        if self.status == PlaybackStatus::Playing {
+            if let Some(prev) = self.last_listen_instant.replace(now) {
+                let raw_ms = now.saturating_duration_since(prev).as_millis() as u64;
+                // Cap per-flush delta to ignore OS sleep/hibernation spikes.
+                let capped = raw_ms.min(2_000);
+                let scaled = (capped as f64 * self.speed.clamp(0.5, 2.0) as f64).round() as u64;
+                self.accumulated_listen_ms = self.accumulated_listen_ms.saturating_add(scaled);
+            }
+        } else {
+            self.last_listen_instant = None;
+        }
+    }
+
+    fn reset_listen_tracking(&mut self, now: Option<Instant>) {
+        self.accumulated_listen_ms = 0;
+        self.last_listen_instant = now;
+    }
+
+    fn take_listen_summary(&mut self, now: Instant, effective_dur_ms: u64) -> (u64, f32) {
+        self.flush_listen_elapsed(now);
+        let eff = effective_dur_ms.max(1);
+        let listened = self.accumulated_listen_ms.min(eff);
+        let rate = (listened as f32 / eff as f32).clamp(0.0, 1.0);
+        (listened, rate)
     }
 }
 
@@ -117,6 +152,22 @@ impl LeMusicCore {
 
     /// Start background loops safely from any OS/UI thread by passing an explicit Tokio Handle
     pub fn start_background_tasks_with_handle(self: &Arc<Self>, handle: tokio::runtime::Handle) {
+        let catalog_core = Arc::downgrade(self);
+        handle.spawn(async move {
+            // Allow interactive cold start first, then progressively backfill old posts.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            loop {
+                {
+                    let Some(core) = catalog_core.upgrade() else { break };
+                    for history in [false, true] {
+                        if let Err(e) = lemusic_recommender::sync(&core.storage, &core.provider, history).await {
+                            tracing::warn!("曲库更新失败: {e}");
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            }
+        });
         // 1. Wire OS SystemMediaBridge hardware/taskbar media keys -> Core (safe on Windows COM thread!)
         let core_for_keys = Arc::clone(self);
         let key_handle = handle.clone();
@@ -173,7 +224,8 @@ impl LeMusicCore {
                 tick_count = tick_count.wrapping_add(1);
 
                 let (is_playing, current_track) = {
-                    let pb = core_tick.playback.lock();
+                    let mut pb = core_tick.playback.lock();
+                    pb.flush_listen_elapsed(Instant::now());
                     (
                         pb.status == PlaybackStatus::Playing,
                         pb.current_index.and_then(|i| pb.queue.get(i).cloned()),
@@ -207,10 +259,20 @@ impl LeMusicCore {
                     }
 
                     if core_tick.audio.take_ended_flag() {
-                        if let Some(t) = &current_track {
-                            core_tick.record_event(t, dur_ms, 1.0, PlayEventType::Complete);
+                        let (repeat_mode, listen_summary) = {
+                            let mut pb = core_tick.playback.lock();
+                            let summary = current_track.as_ref().map(|t| {
+                                pb.take_listen_summary(Instant::now(), t.effective_duration_ms())
+                            });
+                            pb.reset_listen_tracking(None);
+                            (pb.repeat_mode, summary)
+                        };
+                        if let (Some(t), Some((listened, rate))) = (&current_track, listen_summary) {
+                            if rate >= 0.5 && repeat_mode != RepeatMode::SingleLoop {
+                                core_tick.record_event(t, listened, rate, PlayEventType::Complete);
+                            }
                         }
-                        let _ = core_tick.advance_on_track_end().await;
+                        let _ = core_tick.advance_on_track_end(listen_summary).await;
                     }
                 }
             }
@@ -273,6 +335,7 @@ impl LeMusicCore {
                 {
                     let mut pb = self.playback.lock();
                     pb.status = PlaybackStatus::Stopped;
+                    pb.reset_listen_tracking(None);
                 }
                 self.adapters
                     .media_bridge
@@ -287,6 +350,7 @@ impl LeMusicCore {
                 self.advance_prev().await?;
             }
             AppCommand::Seek { position_ms } => {
+                self.playback.lock().flush_listen_elapsed(Instant::now());
                 self.audio.seek_ms(position_ms);
                 self.emit_snapshot();
             }
@@ -297,7 +361,11 @@ impl LeMusicCore {
             }
             AppCommand::SetSpeed { speed } => {
                 self.audio.set_speed(speed);
-                self.playback.lock().speed = speed.clamp(0.5, 2.0);
+                {
+                    let mut pb = self.playback.lock();
+                    pb.flush_listen_elapsed(Instant::now());
+                    pb.speed = speed.clamp(0.5, 2.0);
+                }
                 self.emit_snapshot();
             }
             AppCommand::SetRepeatMode { mode } => {
@@ -363,6 +431,7 @@ impl LeMusicCore {
                     pb.current_index = None;
                     pb.status = PlaybackStatus::Stopped;
                     pb.is_private_fm = false;
+                    pb.reset_listen_tracking(None);
                 }
                 self.emit_snapshot();
             }
@@ -423,6 +492,7 @@ impl LeMusicCore {
                         }
                     }
                     drop(pb);
+                    self.spawn_lyrics(updated, false);
                     self.toast("success", "曲目信息已更新");
                     self.emit_snapshot();
                     self.emit(CoreEvent::LibraryChanged);
@@ -455,6 +525,11 @@ impl LeMusicCore {
                         .suggested_title
                         .clone()
                         .unwrap_or_else(|| format!("{} - 片段 {}", base_track.title, i + 1));
+                    vt.lyric_content = None;
+                    vt.lyric_offset_ms = 0;
+                    if vt.title.contains(" - ") || vt.title.contains('《') {
+                        (vt.title, vt.artist) = clean_bili_title(&vt.title, "");
+                    }
                     vt.trim_start_ms = seg.start_ms;
                     vt.trim_end_ms = seg.end_ms;
                     vt.analysis_status = AnalysisStatus::Done;
@@ -526,10 +601,8 @@ impl LeMusicCore {
                 self.emit(CoreEvent::LibraryChanged);
             }
             AppCommand::DislikeTrack { track_id } => {
-                if let Some(t) = self.storage.get_track(&track_id)? {
-                    self.record_event(&t, 0, 0.0, PlayEventType::Dislike);
-                }
-                self.toast("info", "已减少相似内容推荐");
+                LocalRecommender::feedback(&self.storage, &track_id, "dislike")?;
+                self.toast("info", "已从推荐中屏蔽这首歌");
                 let is_cur = {
                     let pb = self.playback.lock();
                     pb.current_index
@@ -541,12 +614,19 @@ impl LeMusicCore {
                     let _ = self.advance_next(true).await;
                 }
             }
+            AppCommand::PlaySearchResult { track, replace_queue } => {
+                self.play_track_internal(track.clone(), Some(replace_queue), false).await?;
+                self.record_event(&track, 0, 0.0, PlayEventType::SearchPlay);
+            }
+            AppCommand::RecommendationFeedback { track_id, action } => {
+                LocalRecommender::feedback(&self.storage, &track_id, &action)?;
+                if action != "refresh" {
+                    self.toast("info", if action == "undo" { "已撤销反馈" } else { "已更新推荐偏好" });
+                }
+            }
             AppCommand::StartPrivateFm => {
-                let recs = LocalRecommender::generate_recommendations(
-                    &self.storage,
-                    &self.provider,
-                    20,
-                    None,
+                let recs = LocalRecommender::generate(
+                    &self.storage, &self.provider, 5, None, true, &[],
                 )
                 .await?;
                 let tracks: Vec<Track> = recs.into_iter().map(|r| r.track).collect();
@@ -571,7 +651,10 @@ impl LeMusicCore {
                 }
             }
             AppCommand::ResumeImportJob { job_id } => {
-                self.spawn_import_worker(job_id, ImportPreference::default());
+                self.spawn_import_worker(job_id, ImportPreference::default(), false)?;
+            }
+            AppCommand::RetryFailedImports { job_id, preference } => {
+                self.spawn_import_worker(job_id, preference, true)?;
             }
             AppCommand::SelectImportCandidate { item_id, bvid } => {
                 self.select_import_candidate(item_id, &bvid).await?;
@@ -716,10 +799,20 @@ impl LeMusicCore {
         }
 
         // Keyword search on Bilibili
-        let cands = self
+        let mut cands = self
             .provider
             .search_videos(trimmed, music_only, order, page)
             .await?;
+        if order == "totalrank" {
+            let query = trimmed.to_lowercase();
+            cands.sort_by_cached_key(|c| {
+                if !c.is_preferred_label() {
+                    return true;
+                }
+                let title = c.title.to_lowercase();
+                !query.split_whitespace().all(|word| title.contains(word))
+            });
+        }
         let now = Utc::now().timestamp();
         Ok(cands
             .into_iter()
@@ -846,6 +939,10 @@ impl LeMusicCore {
         LocalRecommender::build_taste_summary(&self.storage)
     }
 
+    pub fn list_recommendation_feedback(&self) -> DomainResult<Vec<RecommendationFeedbackEntry>> {
+        LocalRecommender::list_feedback(&self.storage)
+    }
+
     pub fn list_import_jobs(&self) -> DomainResult<Vec<ImportJob>> {
         self.storage.list_import_jobs()
     }
@@ -922,6 +1019,7 @@ impl LeMusicCore {
             };
             pb.current_index = Some(index);
             pb.status = PlaybackStatus::Loading;
+            pb.reset_listen_tracking(None);
             t
         };
         self.emit_snapshot();
@@ -941,6 +1039,7 @@ impl LeMusicCore {
             c
         } else {
             let info = self.provider.get_video_info(&bvid).await?;
+            let _ = lemusic_recommender::enrich(&self.storage, &info);
             let part = info
                 .pages
                 .iter()
@@ -1021,6 +1120,7 @@ impl LeMusicCore {
             pb.waveform_peaks = decoded.waveform_peaks.clone();
             pb.current_decoded = Some(Arc::clone(&decoded));
             pb.play_started_at_ms = track.trim_start_ms;
+            pb.reset_listen_tracking(Some(Instant::now()));
         }
 
         self.adapters.media_bridge.update_metadata(
@@ -1040,6 +1140,8 @@ impl LeMusicCore {
         // Trigger non-blocking client-side auto music recognition in background if not yet analyzed!
         if settings.auto_recognize_on_play && track.analysis_status != AnalysisStatus::Done {
             self.spawn_recognition_for_track(track.id.clone(), false);
+        } else if settings.auto_recognize_on_play {
+            self.spawn_lyrics(track, false);
         }
 
         Ok(())
@@ -1049,9 +1151,11 @@ impl LeMusicCore {
         self.audio.pause();
         {
             let mut pb = self.playback.lock();
+            pb.flush_listen_elapsed(Instant::now());
             if pb.status == PlaybackStatus::Playing {
                 pb.status = PlaybackStatus::Paused;
             }
+            pb.last_listen_instant = None;
         }
         self.adapters.media_bridge.update_playback(
             PlaybackStatus::Paused,
@@ -1067,6 +1171,7 @@ impl LeMusicCore {
             let mut pb = self.playback.lock();
             if pb.status == PlaybackStatus::Paused {
                 pb.status = PlaybackStatus::Playing;
+                pb.last_listen_instant = Some(Instant::now());
             }
         }
         self.adapters.media_bridge.update_playback(
@@ -1077,13 +1182,19 @@ impl LeMusicCore {
         self.emit_snapshot();
     }
 
-    async fn advance_on_track_end(self: &Arc<Self>) -> DomainResult<()> {
+    async fn advance_on_track_end(
+        self: &Arc<Self>,
+        listen_summary: Option<(u64, f32)>,
+    ) -> DomainResult<()> {
         let mode = self.playback.lock().repeat_mode;
         if mode == RepeatMode::SingleLoop {
             let idx = self.playback.lock().current_index;
             if let Some(i) = idx {
                 if let Some(t) = self.playback.lock().queue.get(i).cloned() {
-                    self.record_event(&t, t.total_dur_ms, 1.0, PlayEventType::Repeat);
+                    let (listened, rate) = listen_summary.unwrap_or((t.effective_duration_ms(), 1.0));
+                    if rate >= 0.5 {
+                        self.record_event(&t, listened, rate, PlayEventType::Repeat);
+                    }
                 }
                 return self.play_queue_index(i).await;
             }
@@ -1092,60 +1203,54 @@ impl LeMusicCore {
     }
 
     async fn advance_next(self: &Arc<Self>, manual: bool) -> DomainResult<()> {
-        let (next_idx, is_fm, last_bvid) = {
+        let fm = {
             let pb = self.playback.lock();
-            if pb.queue.is_empty() {
-                return Ok(());
+            if pb.queue.is_empty() { return Ok(()); }
+            let cur = pb.current_index.unwrap_or(0);
+            if pb.is_private_fm {
+                pb.queue.get(cur).cloned().map(|t| (cur, t, pb.queue.len() - cur - 1))
+            } else { None }
+        };
+        if let Some((cur, current, remaining)) = fm {
+            // Re-rank the upcoming tail on manual skip. Never seed with a rejected track.
+            if manual || remaining <= 2 {
+                let seed = if manual { None } else { current.bvid.as_deref() };
+                let recs = LocalRecommender::generate(
+                    &self.storage, &self.provider, 5, seed, true, std::slice::from_ref(&current),
+                ).await?;
+                let mut pb = self.playback.lock();
+                if !pb.is_private_fm || pb.current_index != Some(cur)
+                    || pb.queue.get(cur).map(|t| &t.id) != Some(&current.id) {
+                    return Ok(());
+                }
+                pb.queue.truncate(cur + 1);
+                pb.queue.extend(recs.into_iter().map(|r| r.track));
             }
+            if cur + 1 < self.playback.lock().queue.len() {
+                return self.play_queue_index(cur + 1).await;
+            }
+            self.audio.stop();
+            self.playback.lock().status = PlaybackStatus::Stopped;
+            self.emit_snapshot();
+            self.toast("info", "暂时没有更多符合偏好的曲目");
+            return Ok(());
+        }
+        let next_idx = {
+            let pb = self.playback.lock();
             let cur = pb.current_index.unwrap_or(0);
             let len = pb.queue.len();
-            let last_bv = pb.queue.get(cur).and_then(|t| t.bvid.clone());
-            let next = match pb.repeat_mode {
+            match pb.repeat_mode {
+                _ if len == 0 => None,
                 RepeatMode::Shuffle if len > 1 => {
-                    let mut rng = rand::thread_rng();
-                    let mut cand = rng.gen_range(0..len);
-                    if cand == cur {
-                        cand = (cur + 1) % len;
-                    }
-                    Some(cand)
+                    let cand = rand::thread_rng().gen_range(0..len);
+                    Some(if cand == cur { (cur + 1) % len } else { cand })
                 }
                 RepeatMode::Sequential if !manual && cur + 1 >= len => None,
-                _ => {
-                    if pb.is_private_fm && cur + 1 >= len {
-                        None
-                    } else {
-                        Some((cur + 1) % len)
-                    }
-                }
-            };
-            (next, pb.is_private_fm, last_bv)
+                _ => Some((cur + 1) % len),
+            }
         };
-
         if let Some(idx) = next_idx {
             self.play_queue_index(idx).await
-        } else if is_fm {
-            // Seamlessly extend Private FM queue
-            if let Ok(recs) = LocalRecommender::generate_recommendations(
-                &self.storage,
-                &self.provider,
-                10,
-                last_bvid.as_deref(),
-            )
-            .await
-            {
-                let start_idx = {
-                    let mut pb = self.playback.lock();
-                    let idx = pb.queue.len();
-                    for r in recs {
-                        pb.queue.push(r.track);
-                    }
-                    idx
-                };
-                if start_idx < self.playback.lock().queue.len() {
-                    return self.play_queue_index(start_idx).await;
-                }
-            }
-            Ok(())
         } else {
             self.audio.stop();
             self.playback.lock().status = PlaybackStatus::Stopped;
@@ -1171,18 +1276,22 @@ impl LeMusicCore {
     }
 
     fn record_skip_if_early(&self) {
-        let cur = {
-            let pb = self.playback.lock();
-            pb.current_index.and_then(|i| pb.queue.get(i).cloned())
+        let summary = {
+            let mut pb = self.playback.lock();
+            if matches!(pb.status, PlaybackStatus::Stopped | PlaybackStatus::Loading) {
+                None
+            } else if let Some(t) = pb.current_index.and_then(|i| pb.queue.get(i).cloned()) {
+                let (listened, rate) = pb.take_listen_summary(Instant::now(), t.effective_duration_ms());
+                pb.reset_listen_tracking(None);
+                Some((t, listened, rate))
+            } else {
+                None
+            }
         };
-        if let Some(t) = cur {
-            let pos = self.audio.position_ms();
-            let eff = t.effective_duration_ms().max(1);
-            let listened = pos.saturating_sub(t.trim_start_ms);
-            let rate = (listened as f32 / eff as f32).clamp(0.0, 1.0);
-            if rate < 0.22 && listened > 1_500 {
+        if let Some((t, listened, rate)) = summary {
+            if rate < 0.5 {
                 self.record_event(&t, listened, rate, PlayEventType::Skip);
-            } else if rate >= 0.75 {
+            } else {
                 self.record_event(&t, listened, rate, PlayEventType::Complete);
             }
         }
@@ -1212,7 +1321,8 @@ impl LeMusicCore {
             let Ok(Some(track)) = core.storage.get_track(&track_id) else {
                 return;
             };
-            if !force && track.analysis_status == AnalysisStatus::Done {
+            if track.id.contains(":seg") || (!force && track.analysis_status == AnalysisStatus::Done) {
+                core.spawn_lyrics(track, force);
                 return;
             }
 
@@ -1223,6 +1333,7 @@ impl LeMusicCore {
 
             if let Some(bvid) = &track.bvid {
                 if let Ok(info) = core.provider.get_video_info(bvid).await {
+                    let _ = lemusic_recommender::enrich(&core.storage, &info);
                     desc = info.desc;
                     uploader = info.uploader;
                     let cid = track
@@ -1263,7 +1374,7 @@ impl LeMusicCore {
             let origin_title = track.origin_title.clone();
             let total_dur = track.total_dur_ms;
 
-            let mut result = match tokio::task::spawn_blocking(move || {
+            let result = match tokio::task::spawn_blocking(move || {
                 recognizer.recognize(
                     &source_id,
                     &origin_title,
@@ -1280,23 +1391,6 @@ impl LeMusicCore {
                 Ok(r) => r,
                 Err(_) => return,
             };
-
-            // Fetch synced lyrics via isolated PublicClient (zero Bilibili cookies)
-            let eff_dur = result
-                .segments
-                .first()
-                .map(|s| s.end_ms.saturating_sub(s.start_ms))
-                .unwrap_or(total_dur);
-            if let Ok(Some(lrc)) = fetch_public_lyrics(
-                core.provider.public_client(),
-                &result.cleaned_title,
-                &result.cleaned_artist,
-                eff_dur,
-            )
-            .await
-            {
-                result.lyric_content = Some(lrc);
-            }
 
             if let Ok(Some(updated_track)) = core.storage.apply_recognition(&track_id, &result) {
                 let auto_trim = core.settings.read().auto_trim_enabled;
@@ -1324,6 +1418,7 @@ impl LeMusicCore {
                     );
                 }
 
+                core.spawn_lyrics(updated_track, force);
                 core.emit(CoreEvent::RecognitionCompleted {
                     track_id: track_id.clone(),
                     result: result.clone(),
@@ -1391,60 +1486,85 @@ impl LeMusicCore {
             format!("已解析 {} 首歌曲，后台开始智能匹配 B 站音源", raw_rows.len()),
         );
 
-        self.spawn_import_worker(job_id, preference);
+        self.spawn_import_worker(job_id, preference, false)?;
         Ok(())
     }
 
-    fn spawn_import_worker(self: &Arc<Self>, job_id: String, preference: ImportPreference) {
+    fn spawn_import_worker(
+        self: &Arc<Self>, job_id: String, preference: ImportPreference, retry: bool,
+    ) -> DomainResult<()> {
         let pause_flag = Arc::new(AtomicBool::new(false));
-        self.import_pause_flags
-            .lock()
-            .insert(job_id.clone(), Arc::clone(&pause_flag));
+        let mut flags = self.import_pause_flags.lock();
+        if flags.contains_key(&job_id) {
+            return Ok(());
+        }
+        if retry {
+            self.storage.reset_failed_imports(&job_id)?;
+        }
+        let mut job = self.storage.list_import_jobs()?.into_iter()
+            .find(|j| j.id == job_id)
+            .ok_or_else(|| DomainError::NotFound("导入任务不存在".into()))?;
+        let items = self.storage.list_import_job_items(&job_id)?;
+        flags.insert(job_id.clone(), Arc::clone(&pause_flag));
+        drop(flags);
 
         let core = Arc::clone(self);
         tokio::spawn(async move {
-            let Ok(jobs) = core.storage.list_import_jobs() else {
-                return;
-            };
-            let Some(mut job) = jobs.into_iter().find(|j| j.id == job_id) else {
-                return;
-            };
             job.status = "running".to_string();
             let _ = core.storage.update_import_job(&job);
             core.emit(CoreEvent::ImportJobUpdated { job: job.clone() });
 
-            let Ok(items) = core.storage.list_import_job_items(&job_id) else {
-                return;
-            };
-
+            let mut errors = 0;
             for item in items {
                 if item.match_status != ImportMatchStatus::Pending {
                     continue;
                 }
                 if pause_flag.load(Ordering::SeqCst) {
-                    job.status = "paused".to_string();
-                    let _ = core.storage.update_import_job(&job);
-                    core.emit(CoreEvent::ImportJobUpdated { job });
-                    return;
+                    break;
                 }
-
                 let input = lemusic_domain::ImportTrackInput {
                     raw_title: item.raw_title.clone(),
                     raw_artist: item.raw_artist.clone(),
                     raw_album: None,
                     raw_duration_ms: item.raw_duration_ms,
                 };
-                let (status, score, candidates) =
-                    match_track_on_bilibili(&core.provider, &input, &preference).await;
+                let result = match_track_on_bilibili(&core.provider, &input, &preference);
+                tokio::pin!(result);
+                let result = loop {
+                    tokio::select! {
+                        value = &mut result => break Some(value),
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            if pause_flag.load(Ordering::SeqCst) { break None; }
+                        }
+                    }
+                };
+                let Some(result) = result else { break };
+                let (status, score, candidates) = match result {
+                    Ok(found) => {
+                        errors = 0;
+                        found
+                    }
+                    Err(e) => {
+                        errors += 1;
+                        core.toast("warning", format!("《{}》搜索异常：{}", item.raw_title, e));
+                        if errors >= 2 || matches!(e, DomainError::RateLimited { .. }) {
+                            pause_flag.store(true, Ordering::SeqCst);
+                        }
+                        (ImportMatchStatus::SearchError, 0.0, vec![])
+                    }
+                };
                 let best_bvid = candidates.first().map(|c| c.bvid.clone());
 
-                let _ = core.storage.update_import_item(
+                if let Err(e) = core.storage.update_import_item(
                     item.id,
                     status,
                     score,
                     best_bvid.as_deref(),
                     &candidates,
-                );
+                ) {
+                    core.toast("error", e.to_string());
+                    break;
+                }
 
                 job.processed_count += 1;
                 match status {
@@ -1467,30 +1587,34 @@ impl LeMusicCore {
                         }
                     }
                     ImportMatchStatus::Review => job.review_count += 1,
-                    ImportMatchStatus::Failed => job.failed_count += 1,
+                    ImportMatchStatus::Failed | ImportMatchStatus::SearchError => job.failed_count += 1,
                     ImportMatchStatus::Pending => {}
                 }
 
                 let _ = core.storage.update_import_job(&job);
                 core.emit(CoreEvent::ImportJobUpdated { job: job.clone() });
 
-                // Gentle jittered pacing (650~1050ms) to avoid Bilibili -412 rate limit
-                let sleep_ms = 650 + rand::thread_rng().gen_range(0..400);
-                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             }
 
-            job.status = "completed".to_string();
+            let paused = job.processed_count < job.total_count;
+            job.status = if paused { "paused" } else { "completed" }.into();
             let _ = core.storage.update_import_job(&job);
+            core.import_pause_flags.lock().remove(&job_id);
             core.emit(CoreEvent::ImportJobUpdated { job: job.clone() });
             core.emit(CoreEvent::LibraryChanged);
+            if paused {
+                core.toast("warning", "导入已暂停，可稍后继续匹配");
+                return;
+            }
             core.toast(
-                "success",
+                if job.failed_count > 0 { "warning" } else { "success" },
                 format!(
-                    "歌单《{}》匹配完成：自动入库 {} 首，待确认 {} 首",
-                    job.target_playlist_name, job.auto_ok_count, job.review_count
+                    "歌单《{}》匹配完成：自动入库 {} 首，待确认 {} 首，可重试 {} 首",
+                    job.target_playlist_name, job.auto_ok_count, job.review_count, job.failed_count
                 ),
             );
         });
+        Ok(())
     }
 
     async fn select_import_candidate(&self, item_id: i64, bvid: &str) -> DomainResult<()> {
@@ -1571,5 +1695,45 @@ fn candidate_to_track(
         is_liked: false,
         is_invalid: false,
         created_at: now,
+    }
+}
+
+#[cfg(test)]
+mod playback_tracking_tests {
+    use super::*;
+
+    #[test]
+    fn cumulative_listen_tracking_ignores_pause_and_caps_sleep_spikes() {
+        let mut pb = CorePlaybackState::default();
+        let t0 = Instant::now();
+        pb.status = PlaybackStatus::Playing;
+        pb.speed = 1.0;
+        pb.reset_listen_tracking(Some(t0));
+
+        // 1.2s of active playback accumulates 1200ms.
+        let t1 = t0 + Duration::from_millis(1_200);
+        pb.flush_listen_elapsed(t1);
+        assert_eq!(pb.accumulated_listen_ms, 1_200);
+
+        // Pausing for 10s accumulates 0ms.
+        pb.status = PlaybackStatus::Paused;
+        pb.last_listen_instant = None;
+        let t2 = t1 + Duration::from_secs(10);
+        pb.flush_listen_elapsed(t2);
+        assert_eq!(pb.accumulated_listen_ms, 1_200);
+
+        // Resuming at 1.5x speed for 1s accumulates 1500ms.
+        pb.status = PlaybackStatus::Playing;
+        pb.speed = 1.5;
+        pb.last_listen_instant = Some(t2);
+        let t3 = t2 + Duration::from_secs(1);
+        pb.flush_listen_elapsed(t3);
+        assert_eq!(pb.accumulated_listen_ms, 2_700);
+
+        // A 30s OS sleep jump is capped to 2s raw delta (= 3s at 1.5x).
+        let t4 = t3 + Duration::from_secs(30);
+        let (listened, rate) = pb.take_listen_summary(t4, 200_000);
+        assert_eq!(listened, 5_700);
+        assert!((rate - 0.0285).abs() < 0.001);
     }
 }

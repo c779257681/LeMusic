@@ -16,6 +16,7 @@ import type {
   PlaylistDetail,
   QrLoginPollResult,
   QrLoginSession,
+  RecommendationFeedbackEntry,
   RecommendationItem,
   TasteProfileSummary,
   Track,
@@ -44,6 +45,7 @@ export interface CoreTransport {
   getPlaylistDetail(playlistId: string): Promise<PlaylistDetail>;
   getRecentTracks(limit: number): Promise<Track[]>;
   getTasteSummary(): Promise<TasteProfileSummary>;
+  listRecommendationFeedback(): Promise<RecommendationFeedbackEntry[]>;
   listImportJobs(): Promise<ImportJob[]>;
   listImportJobItems(jobId: string): Promise<ImportJobItem[]>;
   listAudioDevices(): Promise<AudioDeviceInfo[]>;
@@ -101,6 +103,9 @@ export class TauriTransport implements CoreTransport {
   }
   getTasteSummary() {
     return invoke<TasteProfileSummary>("get_taste_summary");
+  }
+  listRecommendationFeedback() {
+    return invoke<RecommendationFeedbackEntry[]>("list_recommendation_feedback");
   }
   listImportJobs() {
     return invoke<ImportJob[]>("list_import_jobs");

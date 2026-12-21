@@ -9,12 +9,39 @@ const NOISE_BLACKLIST: &[&str] = &[
 
 const QUALITY_CLUES: &[&str] = &["hi-res", "无损", "纯享", "官方", "mv", "完整版", "高音质", "flac"];
 
+use lemusic_domain::{DomainError, DomainResult};
+use tokio::time::{sleep_until, Duration, Instant};
+
+// All import jobs share one request budget, including fallback searches.
+static NEXT_SEARCH: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
+
+async fn search(provider: &BiliProvider, query: &str, music: bool) -> DomainResult<Vec<BiliSearchCandidate>> {
+    let mut next = NEXT_SEARCH.lock().await;
+    for attempt in 0..=2 {
+        if let Some(deadline) = *next {
+            sleep_until(deadline).await;
+        }
+        let result = provider.search_videos(query, music, "totalrank", 1).await;
+        let delay = match &result {
+            Err(DomainError::RateLimited { .. }) => 15 << attempt,
+            Err(_) => 3 << attempt,
+            Ok(_) => 1,
+        };
+        *next = Some(Instant::now() + Duration::from_secs(delay));
+        match result {
+            Err(ref e) if attempt < 2 => tracing::warn!("歌单搜索异常，{} 秒后重试: {}", delay, e),
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+
 /// Match one external song against Bilibili search candidates using the 100-point weighted scoring model
 pub async fn match_track_on_bilibili(
     provider: &BiliProvider,
     item: &ImportTrackInput,
     pref: &ImportPreference,
-) -> (ImportMatchStatus, f32, Vec<BiliSearchCandidate>) {
+) -> DomainResult<(ImportMatchStatus, f32, Vec<BiliSearchCandidate>)> {
     let primary_artist = item
         .raw_artist
         .split(['/', '、', ','])
@@ -28,37 +55,77 @@ pub async fn match_track_on_bilibili(
         format!("{} {}", item.raw_title, primary_artist)
     };
 
-    let mut raw_candidates = provider
-        .search_videos(&query, false, "totalrank", 1)
-        .await
-        .unwrap_or_default();
-
-    // Fallback search with title only if combined query yielded nothing
+    let mut raw_candidates = search(provider, &query, false).await?;
+    if pref.prefer_official
+        && !raw_candidates.iter().any(|c| preferred_match(c, item, primary_artist, pref))
+    {
+        match search(provider, &query, true).await {
+            Ok(music) => {
+                for c in music {
+                    if !raw_candidates.iter().any(|old| old.bvid == c.bvid) {
+                        raw_candidates.push(c);
+                    }
+                }
+            }
+            Err(e) => {
+                let ranked = rank_candidates(raw_candidates, item, primary_artist, pref);
+                if ranked.0 == ImportMatchStatus::Failed {
+                    return Err(e);
+                }
+                return Ok(ranked);
+            }
+        }
+    }
     if raw_candidates.is_empty() && !primary_artist.is_empty() {
-        raw_candidates = provider
-            .search_videos(&item.raw_title, true, "totalrank", 1)
-            .await
-            .unwrap_or_default();
+        raw_candidates = search(provider, &item.raw_title, true).await?;
     }
 
-    if raw_candidates.is_empty() {
-        return (ImportMatchStatus::Failed, 0.0, vec![]);
+    Ok(rank_candidates(raw_candidates, item, primary_artist, pref))
+}
+
+fn preferred_match(
+    c: &BiliSearchCandidate,
+    item: &ImportTrackInput,
+    artist: &str,
+    pref: &ImportPreference,
+) -> bool {
+    if !pref.prefer_official || !c.is_preferred_label() {
+        return false;
     }
+    let title = normalize_text(&c.title);
+    let target = normalize_text(&item.raw_title);
+    !target.is_empty()
+        && title.contains(&target)
+        && title.contains(&normalize_text(artist))
+        && match item.raw_duration_ms {
+            Some(ms) if ms > 15_000 => c.duration_ms.abs_diff(ms) <= 30_000,
+            _ => (45_000..=900_000).contains(&c.duration_ms),
+        }
+        && ![
+            "预告", "花絮", "teaser", "合集", "片段", "翻唱", "cover", "live", "现场", "remix",
+        ]
+        .iter()
+        .chain(NOISE_BLACKLIST)
+        .any(|k| title.contains(k) && !target.contains(k))
+}
 
-    let mut scored: Vec<BiliSearchCandidate> = raw_candidates
-        .into_iter()
-        .map(|mut c| {
-            let (score, reason) = score_candidate(&c, item, primary_artist, pref);
-            c.match_score = score;
-            c.score_reason = reason;
-            c
-        })
-        .collect();
-
-    scored.sort_by(|a, b| {
-        b.match_score
-            .partial_cmp(&a.match_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+fn rank_candidates(
+    mut scored: Vec<BiliSearchCandidate>,
+    item: &ImportTrackInput,
+    primary_artist: &str,
+    pref: &ImportPreference,
+) -> (ImportMatchStatus, f32, Vec<BiliSearchCandidate>) {
+    for c in &mut scored {
+        (c.match_score, c.score_reason) = score_candidate(c, item, primary_artist, pref);
+    }
+    scored.sort_by(|a, b| b.match_score.total_cmp(&a.match_score));
+    // Keep the score threshold intact. Prefer the label within each confidence tier.
+    scored.sort_by_cached_key(|c| {
+        (
+            c.match_score < pref.auto_accept_score,
+            c.match_score < 48.0,
+            !preferred_match(c, item, primary_artist, pref),
+        )
     });
     scored.truncate(5);
 
@@ -156,7 +223,10 @@ pub fn score_candidate(
     }
 
     // 5. Quality & popularity clues (10 pts)
-    if QUALITY_CLUES.iter().any(|k| cand_title_l.contains(k)) {
+    if preferred_match(cand, item, primary_artist, pref) {
+        score += 6.0;
+        notes.push("优先唱片公司账号");
+    } else if QUALITY_CLUES.iter().any(|k| cand_title_l.contains(k)) {
         score += if pref.prefer_official { 6.0 } else { 4.0 };
         notes.push("高音质/官方标识");
     }
@@ -197,6 +267,105 @@ fn token_overlap_ratio(needle: &str, haystack: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_priority_requires_a_matching_recording_and_respects_opt_out() {
+        let item = ImportTrackInput {
+            raw_title: "晴天".into(),
+            raw_artist: "周杰伦".into(),
+            raw_album: None,
+            raw_duration_ms: Some(269_000),
+        };
+        let repost = BiliSearchCandidate {
+            bvid: "repost".into(),
+            cid: None,
+            title: "周杰伦 晴天 官方MV".into(),
+            uploader: "杰威尔音乐搬运".into(),
+            uploader_mid: 123,
+            cover_url: String::new(),
+            duration_ms: 269_000,
+            play_count: 8_000_000,
+            tid: 3,
+            match_score: 0.0,
+            score_reason: String::new(),
+        };
+        let label = BiliSearchCandidate {
+            bvid: "label".into(),
+            uploader: "杰威尔音乐".into(),
+            uploader_mid: 1745584728,
+            title: "周杰伦 - 晴天".into(),
+            play_count: 3,
+            ..repost.clone()
+        };
+        let first = |candidate, prefer_official| {
+            let pref = ImportPreference {
+                prefer_official,
+                ..Default::default()
+            };
+            let (_, _, ranked) = rank_candidates(
+                vec![repost.clone(), candidate],
+                &item,
+                &item.raw_artist,
+                &pref,
+            );
+            ranked[0].bvid.clone()
+        };
+        assert_eq!(first(label.clone(), true), "label");
+        assert_eq!(first(label.clone(), false), "repost");
+        for title in ["其他歌手 - 晴天", "周杰伦 - 夜曲", "周杰伦 晴天 现场"] {
+            assert_eq!(
+                first(
+                    BiliSearchCandidate {
+                        title: title.into(),
+                        ..label.clone()
+                    },
+                    true
+                ),
+                "repost"
+            );
+        }
+        assert_eq!(
+            first(
+                BiliSearchCandidate {
+                    duration_ms: 70_000,
+                    ..label.clone()
+                },
+                true
+            ),
+            "repost"
+        );
+        assert_eq!(
+            first(
+                BiliSearchCandidate {
+                    uploader_mid: 999,
+                    ..label.clone()
+                },
+                true
+            ),
+            "repost"
+        );
+        for name in [
+            "索尼音乐中国",
+            "环球音乐中国",
+            "华纳音乐国际",
+            "杰威尔音乐",
+            "相信音乐",
+            "华研国际音乐",
+            "滚石唱片",
+        ] {
+            assert_eq!(
+                first(
+                    BiliSearchCandidate {
+                        uploader_mid: 0,
+                        uploader: name.into(),
+                        ..label.clone()
+                    },
+                    true
+                ),
+                "label"
+            );
+        }
+    }
 
     #[test]
     fn test_matcher_prefers_exact_song_over_guitar_tutorial() {

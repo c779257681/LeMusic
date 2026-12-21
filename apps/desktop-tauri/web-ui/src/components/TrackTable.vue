@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import RecommendationFeedback from "./RecommendationFeedback.vue";
 import { computed, ref } from "vue";
 import {
   Play,
@@ -8,7 +9,6 @@ import {
   ExternalLink,
   ListPlus,
   Trash2,
-  ThumbsDown,
 } from "lucide-vue-next";
 import { useAppStore } from "../stores/app";
 import { transport } from "../transport/coreTransport";
@@ -32,7 +32,7 @@ const customPlaylists = computed(() =>
 
 function playRow(track: Track) {
   store.dispatch({
-    type: "play_track",
+    type: store.activeView === "search" ? "play_search_result" : "play_track",
     payload: { track, replace_queue: props.tracks },
   });
 }
@@ -188,16 +188,7 @@ function openBili(track: Track) {
               >
                 <ExternalLink class="w-3.5 h-3.5" />
               </button>
-              <button
-                v-if="showDislike"
-                @click.stop="
-                  store.dispatch({ type: 'dislike_track', payload: { track_id: track.id } })
-                "
-                class="hover:text-amber-500 cursor-pointer"
-                title="不喜欢 / 减少相似推荐"
-              >
-                <ThumbsDown class="w-3.5 h-3.5" />
-              </button>
+              <RecommendationFeedback v-if="showDislike" :track="track" />
               <button
                 v-if="playlistId && playlistId !== 'system:liked'"
                 @click.stop="
@@ -251,7 +242,7 @@ function openBili(track: Track) {
         <!-- Source / Recommendation Reason -->
         <div class="col-span-2 text-xs text-[var(--lm-text-muted)] truncate">
           <span
-            v-if="reasons?.[track.id]"
+            v-if="reasons?.[track.id]" :title="reasons[track.id]"
             class="px-1.5 py-0.5 rounded bg-[var(--lm-surface)] text-[11px] text-[var(--lm-text-secondary)]"
           >
             {{ reasons[track.id] }}

@@ -1,4 +1,6 @@
 pub mod bili;
+mod catalog;
+pub use catalog::LabelUpload;
 pub mod lyrics;
 pub mod wbi;
 

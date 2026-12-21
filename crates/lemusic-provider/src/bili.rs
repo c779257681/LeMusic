@@ -116,7 +116,7 @@ impl BiliProvider {
             .map(|b3| format!("buvid3={b3}"))
     }
 
-    async fn throttle(&self, min_gap_ms: u64) {
+    pub(crate) async fn throttle(&self, min_gap_ms: u64) {
         let mut last = self.rate_gate.lock().await;
         let elapsed = last.elapsed();
         let target = Duration::from_millis(min_gap_ms);
@@ -146,9 +146,13 @@ impl BiliProvider {
 
     async fn bili_get_json(&self, url: &str, query: &[(String, String)]) -> DomainResult<Value> {
         let parsed = assert_bili_host(url)?;
+        let api_path = parsed.path().to_string();
         self.ensure_guest_buvid3().await;
 
-        let mut req = self.bili_client.get(parsed).query(query);
+        let mut req = self.bili_client.get(parsed);
+        if !query.is_empty() {
+            req = req.query(query);
+        }
         if let Some(cookie) = self.build_cookie_header() {
             req = req.header(COOKIE, cookie);
         }
@@ -158,9 +162,9 @@ impl BiliProvider {
             .await
             .map_err(|e| DomainError::Network(e.to_string()))?;
 
-        if resp.status().as_u16() == 412 {
+        if matches!(resp.status().as_u16(), 412 | 429) {
             return Err(DomainError::RateLimited {
-                code: -412,
+                code: -(resp.status().as_u16() as i64),
                 message: "请求过于频繁触发 B 站风控，请稍后再试或扫码登录账号".into(),
             });
         }
@@ -171,7 +175,7 @@ impl BiliProvider {
             .map_err(|e| DomainError::Parse(e.to_string()))?;
 
         let code = val.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-        if code == -412 || code == -352 {
+        if matches!(code, -412 | -352 | -509 | -429) {
             return Err(DomainError::RateLimited {
                 code,
                 message: val
@@ -186,7 +190,9 @@ impl BiliProvider {
                 .get("message")
                 .and_then(|m| m.as_str())
                 .unwrap_or("B 站接口返回异常");
-            return Err(DomainError::Network(format!("B 站接口错误 ({code}): {msg}")));
+            return Err(DomainError::Network(format!(
+                "B 站接口错误 ({code}) [{api_path}]: {msg}"
+            )));
         }
 
         Ok(val)
@@ -230,10 +236,11 @@ impl BiliProvider {
         Ok(keys)
     }
 
-    async fn bili_get_wbi(&self, url: &str, params: Vec<(String, String)>) -> DomainResult<Value> {
+    pub(crate) async fn bili_get_wbi(&self, url: &str, params: Vec<(String, String)>) -> DomainResult<Value> {
         let keys = self.ensure_wbi_keys().await?;
-        let signed = keys.sign_params(params);
-        self.bili_get_json(url, &signed).await
+        let signed_qs = keys.sign_query_string(params);
+        let full_url = format!("{url}?{signed_qs}");
+        self.bili_get_json(&full_url, &[]).await
     }
 
     // ---- Bilibili Authentication (QR Login + User Info) ----
@@ -587,6 +594,27 @@ impl BiliProvider {
         Ok(tags)
     }
 
+    /// Fetch caption text with the cookie-free client. Keep only this track's interval.
+    pub async fn lyric_subtitles(&self, bvid: &str, cid: u64, start: u64, end: u64) -> Option<String> {
+        let player = self.bili_get_wbi(
+            "https://api.bilibili.com/x/player/wbi/v2",
+            vec![("bvid".into(), bvid.into()), ("cid".into(), cid.to_string())],
+        ).await.ok()?;
+        let entries = player.pointer("/data/subtitle/subtitles")?.as_array()?;
+        let sub = entries.iter().filter(|s| s["subtitle_url"].as_str().is_some_and(|u| !u.is_empty()))
+            .min_by_key(|s| {
+                let lang = s["lan"].as_str().unwrap_or_default();
+                (lang.starts_with("ai-"), !lang.contains("zh"))
+            })?;
+        let raw = sub["subtitle_url"].as_str()?;
+        let url = url::Url::parse(&if raw.starts_with("//") { format!("https:{raw}") } else { raw.into() }).ok()?;
+        if url.scheme() != "https" || !url.host_str()?.ends_with(".hdslb.com") {
+            return None;
+        }
+        let body = crate::lyrics::json(self.public_client().get(url)).await?;
+        crate::lyrics::captions(&body, start, end)
+    }
+
     /// Fetch official Bilibili video chapters (view_points) for L1 instant music segmentation
     pub async fn get_video_chapters(&self, bvid: &str, cid: u64) -> DomainResult<Vec<MusicSegment>> {
         let val = self
@@ -812,21 +840,45 @@ impl BiliProvider {
         order: &str,
         page: u32,
     ) -> DomainResult<Vec<BiliSearchCandidate>> {
+        self.search_videos_with_tid(keyword, if music_only { Some(3) } else { None }, order, page)
+            .await
+    }
+
+    pub async fn search_videos_with_tid(
+        &self,
+        keyword: &str,
+        tid: Option<u32>,
+        order: &str,
+        page: u32,
+    ) -> DomainResult<Vec<BiliSearchCandidate>> {
+        let kw = keyword.trim();
+        if kw.is_empty() {
+            return Ok(vec![]);
+        }
         self.throttle(350).await;
+        let valid_order = match order {
+            "totalrank" | "click" | "pubdate" | "dm" | "stow" | "scores" => order,
+            _ => "totalrank",
+        };
         let mut params = vec![
             ("search_type".into(), "video".into()),
-            ("keyword".into(), keyword.trim().to_string()),
+            ("keyword".into(), kw.to_string()),
             ("page".into(), page.max(1).to_string()),
-            ("order".into(), order.to_string()),
+            ("order".into(), valid_order.to_string()),
         ];
-        if music_only {
-            params.push(("tids".into(), "3".into())); // 音乐区
+        if let Some(t) = tid {
+            params.push(("tids".into(), t.to_string()));
         }
 
         let val = self
             .bili_get_wbi("https://api.bilibili.com/x/web-interface/wbi/search/type", params)
             .await?;
 
+        if !val.pointer("/data/result").is_some_and(Value::is_array)
+            && val.pointer("/data/numResults").and_then(Value::as_u64) != Some(0)
+        {
+            return Err(DomainError::Parse("B 站搜索响应缺少结果列表".into()));
+        }
         let mut results = Vec::new();
         if let Some(arr) = val.pointer("/data/result").and_then(|v| v.as_array()) {
             for item in arr {
@@ -853,12 +905,10 @@ impl BiliProvider {
                     bvid,
                     cid: None,
                     title,
-                    uploader: item
-                        .get("author")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    uploader_mid: item.get("mid").and_then(|v| v.as_u64()).unwrap_or(0),
+                    uploader: strip_html_tags(item.get("author").and_then(Value::as_str).unwrap_or("")),
+                    uploader_mid: item.get("mid")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                        .unwrap_or(0),
                     cover_url: normalize_url(item.get("pic").and_then(|v| v.as_str()).unwrap_or("")),
                     duration_ms: parse_duration_str_ms(dur_str),
                     play_count: item.get("play").and_then(|v| v.as_u64()).unwrap_or(0),
@@ -871,53 +921,101 @@ impl BiliProvider {
         Ok(results)
     }
 
+    /// Fetch music zone hot tracks using reliable ranking/region (avoids ranking/v2 -400/-352)
+    /// supplemented with curated WBI music-zone search for full-length songs.
     pub async fn get_music_ranking(&self, rid: u32) -> DomainResult<Vec<BiliSearchCandidate>> {
-        let val = self
-            .bili_get_wbi(
-                "https://api.bilibili.com/x/web-interface/ranking/v2",
-                vec![("rid".into(), rid.to_string()), ("type".into(), "all".into())],
-            )
-            .await?;
-
         let mut list = Vec::new();
-        if let Some(arr) = val.pointer("/data/list").and_then(|v| v.as_array()) {
-            for item in arr.iter().take(40) {
-                let bvid = item
-                    .get("bvid")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if bvid.is_empty() {
-                    continue;
+        let mut seen = std::collections::HashSet::new();
+
+        // 1. Official regional hot list (supports rid 3, 28, 31, 30, 59, 29 without -400/-352)
+        if let Ok(val) = self
+            .bili_get_json(
+                "https://api.bilibili.com/x/web-interface/ranking/region",
+                &[
+                    ("rid".into(), rid.to_string()),
+                    ("day".into(), "7".into()),
+                    ("original".into(), "0".into()),
+                ],
+            )
+            .await
+        {
+            if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let bvid = item
+                        .get("bvid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if bvid.is_empty() || !seen.insert(bvid.clone()) {
+                        continue;
+                    }
+                    let duration_ms = item
+                        .get("duration")
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(parse_duration_str_ms)
+                                .or_else(|| v.as_u64().map(|s| s * 1000))
+                        })
+                        .unwrap_or(0);
+                    // Skip very short non-song clips (< 45s)
+                    if duration_ms > 0 && duration_ms < 45_000 {
+                        continue;
+                    }
+                    list.push(BiliSearchCandidate {
+                        bvid,
+                        cid: None,
+                        title: item
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        uploader: item
+                            .get("author")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        uploader_mid: item.get("mid").and_then(|v| v.as_u64()).unwrap_or(0),
+                        cover_url: normalize_url(
+                            item.get("pic").and_then(|v| v.as_str()).unwrap_or(""),
+                        ),
+                        duration_ms,
+                        play_count: item.get("play").and_then(|v| v.as_u64()).unwrap_or(0),
+                        tid: rid,
+                        match_score: 0.0,
+                        score_reason: "B 站音乐区热榜".into(),
+                    });
                 }
-                list.push(BiliSearchCandidate {
-                    bvid,
-                    cid: item.get("cid").and_then(|v| v.as_u64()),
-                    title: item
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    uploader: item
-                        .pointer("/owner/name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    uploader_mid: item
-                        .pointer("/owner/mid")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    cover_url: normalize_url(item.get("pic").and_then(|v| v.as_str()).unwrap_or("")),
-                    duration_ms: item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) * 1000,
-                    play_count: item
-                        .pointer("/stat/view")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    tid: item.get("tid").and_then(|v| v.as_u64()).unwrap_or(rid as u64) as u32,
-                    match_score: 0.0,
-                    score_reason: "B 站音乐区热门榜".into(),
-                });
             }
+        }
+
+        // 2. Supplement with curated WBI music-partition search so every tab has 20+ full songs
+        let seed_kw = match rid {
+            28 => "原创音乐 纯享",
+            31 => "翻唱 高音质",
+            30 => "VOCALOID 原创",
+            59 => "钢琴 吉他 演奏",
+            29 => "现场 Live 纯享",
+            _ => "无损 纯享 MV",
+        };
+        if let Ok(extra) = self
+            .search_videos_with_tid(seed_kw, Some(rid), "stow", 1)
+            .await
+        {
+            for mut item in extra {
+                if item.duration_ms >= 60_000
+                    && item.duration_ms <= 900_000
+                    && seen.insert(item.bvid.clone())
+                {
+                    item.score_reason = "B 站音乐区高收藏精选".into();
+                    list.push(item);
+                }
+            }
+        }
+
+        if list.is_empty() {
+            return Err(DomainError::Network(
+                "暂未拉取到 B 站音乐区榜单，请稍后重试或扫码登录".into(),
+            ));
         }
         Ok(list)
     }
@@ -975,6 +1073,9 @@ impl BiliProvider {
     }
 
     pub async fn list_user_fav_folders(&self, mid: u64) -> DomainResult<Vec<BiliFavFolder>> {
+        if mid == 0 {
+            return Ok(vec![]);
+        }
         let val = self
             .bili_get_json(
                 "https://api.bilibili.com/x/v3/fav/folder/created/list-all",
@@ -1011,6 +1112,9 @@ impl BiliProvider {
         &self,
         media_id: u64,
     ) -> DomainResult<(String, Vec<BiliSearchCandidate>)> {
+        if media_id == 0 {
+            return Err(DomainError::InvalidInput("收藏夹 ID 无效".into()));
+        }
         let mut all = Vec::new();
         let mut folder_title = format!("B站收藏夹 {media_id}");
         for page in 1..=10 {
@@ -1022,6 +1126,7 @@ impl BiliProvider {
                         ("media_id".into(), media_id.to_string()),
                         ("pn".into(), page.to_string()),
                         ("ps".into(), "20".into()),
+                        ("platform".into(), "web".into()),
                     ],
                 )
                 .await?;

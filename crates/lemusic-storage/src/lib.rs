@@ -19,6 +19,8 @@ pub struct Storage {
     is_portable: bool,
 }
 
+mod recommendations;
+
 impl Storage {
     pub fn open(db_path: &Path, cache_dir: &Path, is_portable: bool) -> DomainResult<Self> {
         if let Some(parent) = db_path.parent() {
@@ -47,6 +49,10 @@ impl Storage {
         let conn = self.conn.lock();
         conn.execute_batch(
             r#"
+            CREATE TABLE IF NOT EXISTS recommendation_data (
+                bucket TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(bucket,id)
+            );
             CREATE TABLE IF NOT EXISTS media_sources (
                 id              TEXT PRIMARY KEY,
                 source_type     TEXT NOT NULL,
@@ -397,6 +403,17 @@ impl Storage {
         self.get_track(track_id)
     }
 
+    /// A late network response must never attach lyrics to an edited song.
+    pub fn save_lyrics(&self, track: &Track, content: &str) -> DomainResult<bool> {
+        let changed = self.conn.lock().execute(
+            "UPDATE tracks SET lyric_content = ?1 WHERE id = ?2 AND title = ?3 AND artist = ?4
+             AND trim_start_ms = ?5 AND trim_end_ms = ?6 AND lyric_content IS ?7",
+            params![content, track.id, track.title, track.artist, track.trim_start_ms as i64,
+                    track.trim_end_ms as i64, track.lyric_content],
+        ).map_err(|e| DomainError::Storage(e.to_string()))?;
+        Ok(changed == 1)
+    }
+
     pub fn update_track_metadata(
         &self,
         track_id: &str,
@@ -407,7 +424,8 @@ impl Storage {
     ) -> DomainResult<Option<Track>> {
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE tracks SET title = ?1, artist = ?2, album = ?3, lyric_offset_ms = ?4, is_user_edited = 1
+            "UPDATE tracks SET lyric_content = CASE WHEN title = ?1 AND artist = ?2 THEN lyric_content END,
+             title = ?1, artist = ?2, album = ?3, lyric_offset_ms = ?4, is_user_edited = 1
              WHERE id = ?5",
             params![title, artist, album, lyric_offset_ms, track_id],
         )
@@ -653,13 +671,14 @@ impl Storage {
         let mut stmt = conn
             .prepare(
                 "SELECT track_id, played_at, hour_of_day, listen_ms, completion_rate, event_type
-                 FROM play_events ORDER BY played_at DESC LIMIT ?1",
+                 FROM play_events ORDER BY played_at DESC, id DESC LIMIT ?1",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(params![limit as i64], |r| {
                 let ev_str: String = r.get(5)?;
                 let event_type = match ev_str.as_str() {
+                    "search_play" => PlayEventType::SearchPlay,
                     "skip" => PlayEventType::Skip,
                     "like" => PlayEventType::Like,
                     "dislike" => PlayEventType::Dislike,
@@ -743,6 +762,31 @@ impl Storage {
         Ok(())
     }
 
+    pub fn reset_failed_imports(&self, job_id: &str) -> DomainResult<()> {
+        let mut conn = self.conn.lock();
+        let storage = |e: rusqlite::Error| DomainError::Storage(e.to_string());
+        let tx = conn.transaction().map_err(storage)?;
+        let changed = tx.execute(
+            "UPDATE import_job_items SET match_status='pending', match_score=0,
+                selected_bvid=NULL, candidates_json='[]'
+             WHERE job_id=?1 AND match_status IN ('failed','search_error')
+             AND EXISTS (SELECT 1 FROM import_jobs j JOIN playlists p ON p.id=j.target_playlist_id
+                         WHERE j.id=?1)",
+            params![job_id],
+        ).map_err(storage)?;
+        if changed == 0 {
+            return Err(DomainError::InvalidInput("没有可重试的歌曲，或目标歌单已删除".into()));
+        }
+        tx.execute(
+            "UPDATE import_jobs SET status='paused', failed_count=0,
+             processed_count=(SELECT count(*) FROM import_job_items WHERE job_id=?1 AND match_status!='pending'),
+             auto_ok_count=(SELECT count(*) FROM import_job_items WHERE job_id=?1 AND match_status='auto_ok'),
+             review_count=(SELECT count(*) FROM import_job_items WHERE job_id=?1 AND match_status='review')
+             WHERE id=?1", params![job_id],
+        ).map_err(storage)?;
+        tx.commit().map_err(storage)
+    }
+
     pub fn update_import_job(&self, job: &ImportJob) -> DomainResult<()> {
         let conn = self.conn.lock();
         conn.execute(
@@ -775,6 +819,7 @@ impl Storage {
             ImportMatchStatus::AutoOk => "auto_ok",
             ImportMatchStatus::Review => "review",
             ImportMatchStatus::Failed => "failed",
+            ImportMatchStatus::SearchError => "search_error",
         };
         let cand_json =
             serde_json::to_string(candidates).map_err(|e| DomainError::Parse(e.to_string()))?;
@@ -833,6 +878,7 @@ impl Storage {
                     "auto_ok" => ImportMatchStatus::AutoOk,
                     "review" => ImportMatchStatus::Review,
                     "failed" => ImportMatchStatus::Failed,
+                    "search_error" => ImportMatchStatus::SearchError,
                     _ => ImportMatchStatus::Pending,
                 };
                 let cjson: String = r.get(8)?;
@@ -1013,11 +1059,13 @@ impl Storage {
             }
         }
         let settings = self.load_settings()?;
+        let feedback: Vec<serde_json::Value> = self.rec_list("feedback").unwrap_or_default();
         let payload = serde_json::json!({
-            "version": 1,
+            "version": 2,
             "exported_at": Utc::now().timestamp(),
             "settings": settings,
             "playlists": details,
+            "recommendation_feedback": feedback,
         });
         serde_json::to_string_pretty(&payload).map_err(|e| DomainError::Parse(e.to_string()))
     }
@@ -1102,4 +1150,69 @@ fn bytes_to_floats(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+#[cfg(test)]
+mod lyric_tests {
+    use super::*;
+
+    #[test]
+    fn cache_survives_offset_but_not_renames_or_stale_results() {
+        let db = Storage {
+            conn: Mutex::new(Connection::open_in_memory().unwrap()),
+            cache_dir: PathBuf::new(),
+            is_portable: false,
+        };
+        db.migrate().unwrap();
+        db.conn.lock().execute_batch(
+            "INSERT INTO media_sources(id, source_type, origin_title, created_at) VALUES ('s','bili','song',0);
+             INSERT INTO tracks(id,source_id,title,artist,created_at) VALUES ('t','s','song','artist',0);"
+        ).unwrap();
+        let song = db.get_track("t").unwrap().unwrap();
+        assert!(db.save_lyrics(&song, "lyrics").unwrap());
+        assert!(!db.save_lyrics(&song, "late").unwrap());
+        let edited = db.update_track_metadata("t", "song", "artist", None, 130).unwrap().unwrap();
+        assert_eq!(edited.lyric_content.as_deref(), Some("lyrics"));
+        let other = db.update_track_metadata("t", "other", "artist", None, 0).unwrap().unwrap();
+        assert!(other.lyric_content.is_none());
+        assert!(!db.save_lyrics(&song, "stale").unwrap());
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn retry_only_resets_failed_and_search_errors() {
+        let db = Storage {
+            conn: Mutex::new(Connection::open_in_memory().unwrap()),
+            cache_dir: PathBuf::new(),
+            is_portable: false,
+        };
+        db.migrate().unwrap();
+        db.conn.lock().execute(
+            "INSERT INTO playlists(id,name,updated_at) VALUES ('p','test',0)", [],
+        ).unwrap();
+        let job = ImportJob {
+            id: "j".into(), platform: "qq".into(), target_playlist_id: "p".into(),
+            target_playlist_name: "test".into(), total_count: 4, processed_count: 4,
+            auto_ok_count: 1, review_count: 1, failed_count: 2,
+            status: "completed".into(), created_at: 0,
+        };
+        db.create_import_job(&job, &vec![("song".into(), "artist".into(), None); 4]).unwrap();
+        use ImportMatchStatus::*;
+        let items = || db.list_import_job_items("j").unwrap();
+        for (item, status) in items().iter().zip([AutoOk, Review, Failed, SearchError]) {
+            db.update_import_item(item.id, status, 50., Some("BV"), &[]).unwrap();
+        }
+        assert_eq!(items()[3].match_status, SearchError);
+        db.reset_failed_imports("j").unwrap();
+        assert_eq!(items().iter().map(|i| i.match_status).collect::<Vec<_>>(),
+                   [AutoOk, Review, Pending, Pending]);
+        let job = db.list_import_jobs().unwrap().remove(0);
+        assert_eq!((job.processed_count, job.failed_count, job.auto_ok_count, job.review_count),
+                   (2, 0, 1, 1));
+        assert!(db.reset_failed_imports("j").is_err());
+    }
 }

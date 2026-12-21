@@ -71,17 +71,12 @@ export function parseLrcLines(raw: string | null): ParsedLyricLine[] {
     if (!text) continue;
     let m: RegExpExecArray | null;
     re.lastIndex = 0;
-    let matched = false;
     while ((m = re.exec(row)) !== null) {
-      matched = true;
       const min = parseInt(m[1], 10);
       const sec = parseInt(m[2], 10);
       const fracStr = m[3] || "0";
       const frac = parseInt(fracStr, 10) * (fracStr.length === 1 ? 100 : fracStr.length === 2 ? 10 : 1);
       lines.push({ time_ms: (min * 60 + sec) * 1000 + frac, text });
-    }
-    if (!matched) {
-      lines.push({ time_ms: 0, text });
     }
   }
   return lines.sort((a, b) => a.time_ms - b.time_ms);
