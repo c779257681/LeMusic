@@ -1,16 +1,6 @@
 name: Web CD (GHCR + VPS SSH Auto-Deploy)
 
 on:
-  push:
-    branches:
-      - feat/web-player
-    tags:
-      - "web-v*"
-    paths-ignore:
-      - "docs/**"
-      - "README.md"
-      - "LeMusic项目书.md"
-      - "AGENTS.md"
   workflow_dispatch:
     inputs:
       skip_deploy:
