@@ -1,11 +1,11 @@
 FROM node:24-bookworm-slim AS ui
-WORKDIR /ui
-COPY apps/web-ui/package*.json ./
-RUN npm ci --no-audit --no-fund
-COPY apps/web-ui/ ./
-RUN npm run build
+WORKDIR /src
+COPY package.json ./
+COPY packages/ packages/
+COPY apps/web-app/ apps/web-app/
+RUN npm --prefix apps/web-app ci --no-audit --no-fund && npm --prefix apps/web-app run build
 
-FROM rust:bookworm AS provider
+FROM rust:bookworm AS server
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
@@ -13,16 +13,19 @@ COPY platforms/ platforms/
 COPY apps/headless-cli/ apps/headless-cli/
 COPY apps/desktop-tauri/src-tauri/ apps/desktop-tauri/src-tauri/
 COPY apps/web-server/ apps/web-server/
-RUN cargo build --locked --release -p lemusic-web-provider
+RUN cargo build --locked --release -p lemusic-server
 
-FROM node:24-bookworm-slim
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN useradd --system --create-home --home-dir /app lemusic && mkdir -p /data && chown lemusic:lemusic /data
 WORKDIR /app
-ENV HOST=0.0.0.0 PORT=8080 DATA_DIR=/data PROVIDER_BIN=/usr/local/bin/lemusic-web-provider
-COPY --from=provider /src/target/release/lemusic-web-provider /usr/local/bin/
-COPY --from=ui /ui/dist/ web-ui/dist/
-COPY apps/web-server/server.mjs apps/web-server/provider.mjs apps/web-server/library.mjs web-server/
-RUN mkdir -p /data && chown node:node /data
-USER node
+ENV HOST=0.0.0.0 \
+    PORT=8080 \
+    LEMUSIC_DATA_DIR=/data \
+    LEMUSIC_WEB_DIST=/app/web-app/dist
+COPY --from=server /src/target/release/lemusic-server /usr/local/bin/lemusic-server
+COPY --from=ui /src/apps/web-app/dist/ /app/web-app/dist/
+USER lemusic
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD ["node","-e","fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-CMD ["node","web-server/server.mjs"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD ["curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+CMD ["lemusic-server"]

@@ -11,9 +11,10 @@ use lemusic_domain::{
     AnalysisStatus, AppCommand, AppSettings, AudioDeviceInfo, AuthState, BiliFavFolder,
     BiliSearchCandidate, CacheStats, CoreEvent, DomainError, DomainResult, EventSink, ImportJob,
     ImportJobItem, ImportMatchStatus, ImportPreference, MediaKeyAction, PlatformAdapters,
-    PlayEvent, PlayEventType, PlaybackStatus, PlayerSnapshot, Playlist, PlaylistDetail,
-    QrLoginPollResult, QrLoginSession, QualityTier, RecommendationFeedbackEntry, RecommendationItem,
-    RepeatMode, TasteProfileSummary, Track,
+    PlayEvent, PlayEventType, PlaybackReport, PlaybackStatus, PlayerSnapshot, Playlist,
+    PlaylistDetail, PreparedAudioTrack, QrLoginPollResult, QrLoginSession, QualityPreference,
+    QualityTier, RecommendationFeedbackEntry, RecommendationItem, RepeatMode, TasteProfileSummary,
+    Track,
 };
 use lemusic_importer::{match_track_on_bilibili, parse_external_input};
 use lemusic_provider::{extract_bvid, extract_fav_media_id, BiliProvider};
@@ -968,6 +969,208 @@ impl LeMusicCore {
         self.storage.export_backup_json()
     }
 
+    pub fn get_track(&self, track_id: &str) -> DomainResult<Option<Track>> {
+        self.storage.get_track(track_id)
+    }
+
+    pub fn get_cached_audio_path(&self, cache_key: &str) -> DomainResult<Option<std::path::PathBuf>> {
+        self.storage.get_cached_audio(cache_key)
+    }
+
+    pub fn cache_audio_bytes(
+        &self,
+        cache_key: &str,
+        quality_id: u32,
+        bytes: &[u8],
+    ) -> DomainResult<std::path::PathBuf> {
+        let max_mb = self.settings.read().max_cache_mb;
+        self.storage
+            .put_cached_audio(cache_key, quality_id, bytes, max_mb)
+    }
+
+    pub async fn proxy_bili_image(&self, raw_url: &str) -> DomainResult<(Vec<u8>, String)> {
+        self.provider.fetch_bili_image(raw_url).await
+    }
+
+    /// Record a playback behavior event reported by an independent Web / Mobile browser player
+    pub fn record_external_playback_event(&self, report: PlaybackReport) -> DomainResult<()> {
+        if self.storage.get_track(&report.track.id)?.is_none() {
+            let _ = self.storage.upsert_track(&report.track);
+        }
+        self.record_event(
+            &report.track,
+            report.listen_ms,
+            report.completion_rate.clamp(0.0, 1.0),
+            report.event_type,
+        );
+        self.emit(CoreEvent::LibraryChanged);
+        Ok(())
+    }
+
+    /// Stateless Private FM next-batch generator for independent multi-device Web / Mobile FM sessions
+    pub async fn next_fm_tracks(
+        &self,
+        count: usize,
+        seed_bvid: Option<&str>,
+        exclude_ids: &[String],
+    ) -> DomainResult<Vec<RecommendationItem>> {
+        let mut excluded: Vec<Track> = Vec::with_capacity(exclude_ids.len());
+        let now = Utc::now().timestamp();
+        for id in exclude_ids {
+            if let Ok(Some(t)) = self.storage.get_track(id) {
+                excluded.push(t);
+            } else {
+                excluded.push(Track {
+                    id: id.clone(),
+                    source_id: id.clone(),
+                    bvid: None,
+                    cid: None,
+                    part_index: 1,
+                    title: String::new(),
+                    origin_title: String::new(),
+                    artist: String::new(),
+                    album: None,
+                    cover_url: String::new(),
+                    total_dur_ms: 0,
+                    trim_start_ms: 0,
+                    trim_end_ms: 0,
+                    loudness_lufs: None,
+                    chromaprint: None,
+                    audio_embedding: None,
+                    lyric_content: None,
+                    lyric_offset_ms: 0,
+                    analysis_status: AnalysisStatus::Pending,
+                    analysis_method: None,
+                    quality_tier: None,
+                    is_user_edited: false,
+                    is_liked: false,
+                    is_invalid: false,
+                    created_at: now,
+                });
+            }
+        }
+        LocalRecommender::generate(
+            &self.storage,
+            &self.provider,
+            count.clamp(1, 20),
+            seed_bvid,
+            true,
+            &excluded,
+        )
+        .await
+    }
+
+    /// Shared Web / Multi-frontend media preparation:
+    /// resolves CID & DASH stream (respecting browser FLAC capability), caches on disk for HTTP 206 Range streaming,
+    /// triggers background AI recognition & lyrics, and returns track metadata + stream URL.
+    pub async fn prepare_track_audio(
+        self: &Arc<Self>,
+        mut track: Track,
+        quality_override: Option<QualityTier>,
+        allow_flac: bool,
+    ) -> DomainResult<PreparedAudioTrack> {
+        if let Ok(Some(saved)) = self.storage.get_track(&track.id) {
+            track = saved;
+        } else {
+            let _ = self.storage.upsert_track(&track);
+        }
+
+        let bvid = track
+            .bvid
+            .clone()
+            .ok_or_else(|| DomainError::InvalidInput("当前曲目缺少 B 站 BV 号".into()))?;
+
+        let cid = if let Some(c) = track.cid {
+            c
+        } else {
+            let info = self.provider.get_video_info(&bvid).await?;
+            let _ = lemusic_recommender::enrich(&self.storage, &info);
+            let part = info
+                .pages
+                .iter()
+                .find(|p| p.page == track.part_index)
+                .or_else(|| info.pages.first());
+            let resolved_cid = part.map(|p| p.cid).unwrap_or(0);
+            if resolved_cid == 0 {
+                return Err(DomainError::NotFound("无法获取视频 CID".into()));
+            }
+            track.cid = Some(resolved_cid);
+            if track.total_dur_ms == 0 {
+                track.total_dur_ms = part.map(|p| p.duration_ms).unwrap_or(info.duration_ms);
+                if track.trim_end_ms == 0 {
+                    track.trim_end_ms = track.total_dur_ms;
+                }
+            }
+            let _ = self.storage.upsert_track(&track);
+            resolved_cid
+        };
+
+        let settings = self.settings.read().clone();
+        let effective_pref = if !allow_flac
+            && matches!(
+                settings.quality_preference,
+                QualityPreference::AutoHighest | QualityPreference::HiResFirst
+            ) {
+            QualityPreference::Balanced192k
+        } else {
+            settings.quality_preference
+        };
+        let effective_override = match quality_override {
+            Some(QualityTier::HiRes) if !allow_flac => Some(QualityTier::High192k),
+            other => other,
+        };
+
+        let stream = self
+            .provider
+            .resolve_audio_stream(&bvid, cid, effective_pref, effective_override)
+            .await?;
+
+        let cache_key = format!("{bvid}:{cid}:{}", stream.quality.bili_id());
+        let cache_path = if let Some(path) = self.storage.get_cached_audio(&cache_key)? {
+            path
+        } else {
+            let bytes = self.provider.download_audio_bytes(&stream).await?;
+            self.storage.put_cached_audio(
+                &cache_key,
+                stream.quality.bili_id(),
+                &bytes,
+                settings.max_cache_mb,
+            )?
+        };
+
+        let total_bytes = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
+        let mime_type = if stream.quality == QualityTier::HiRes {
+            "audio/flac".to_string()
+        } else {
+            "audio/mp4".to_string()
+        };
+
+        track.quality_tier = Some(stream.quality);
+        let _ = self.storage.upsert_track(&track);
+
+        if settings.auto_recognize_on_play && track.analysis_status != AnalysisStatus::Done {
+            self.spawn_recognition_for_track_with_cache(
+                track.id.clone(),
+                Some((cache_path, stream.quality == QualityTier::HiRes)),
+                false,
+            );
+        } else if settings.auto_recognize_on_play && track.lyric_content.is_none() {
+            self.spawn_lyrics(track.clone(), false);
+        }
+
+        let stream_url = format!("/api/v1/stream/{cache_key}");
+        Ok(PreparedAudioTrack {
+            track,
+            cache_key,
+            stream_url,
+            mime_type,
+            quality: stream.quality,
+            available_qualities: stream.available_qualities,
+            total_bytes,
+            waveform_peaks: vec![],
+        })
+    }
+
     // ---- Internal Playback & Background Workers ----
 
     async fn play_track_internal(
@@ -1316,6 +1519,15 @@ impl LeMusicCore {
     // ---- Background Auto Music Recognition Worker ----
 
     fn spawn_recognition_for_track(self: &Arc<Self>, track_id: String, force: bool) {
+        self.spawn_recognition_for_track_with_cache(track_id, None, force);
+    }
+
+    fn spawn_recognition_for_track_with_cache(
+        self: &Arc<Self>,
+        track_id: String,
+        cache_hint: Option<(std::path::PathBuf, bool)>,
+        force: bool,
+    ) {
         let core = Arc::clone(self);
         tokio::spawn(async move {
             let Ok(Some(track)) = core.storage.get_track(&track_id) else {
@@ -1355,7 +1567,7 @@ impl LeMusicCore {
                 }
             }
 
-            let decoded = {
+            let mut decoded = {
                 let pb = core.playback.lock();
                 let is_cur = pb
                     .current_index
@@ -1368,6 +1580,31 @@ impl LeMusicCore {
                     None
                 }
             };
+
+            if decoded.is_none() {
+                let cached_target = cache_hint.or_else(|| {
+                    let bvid = track.bvid.as_deref()?;
+                    let cid = track.cid?;
+                    for (qid, is_flac) in [(30251, true), (30280, false), (30232, false), (30216, false)] {
+                        let key = format!("{bvid}:{cid}:{qid}");
+                        if let Ok(Some(p)) = core.storage.get_cached_audio(&key) {
+                            return Some((p, is_flac));
+                        }
+                    }
+                    None
+                });
+                if let Some((path, is_flac)) = cached_target {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        let hint_ext = if is_flac { Some("flac") } else { Some("m4a") };
+                        if let Ok(Ok(dec)) =
+                            tokio::task::spawn_blocking(move || decode_audio_bytes(bytes, hint_ext))
+                                .await
+                        {
+                            decoded = Some(Arc::new(dec));
+                        }
+                    }
+                }
+            }
 
             let recognizer = Arc::clone(&core.recognizer);
             let source_id = track.source_id.clone();

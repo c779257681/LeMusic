@@ -1,5 +1,7 @@
 # LeMusic Web 播放器项目书
 
+> **架构演进说明**：本分支已按 [多端架构设计文档.md](./多端架构设计文档.md) 升级为**纯 Rust 核心复用（`crates/lemusic-http` + `apps/web-server`）+ 前端 Monorepo（`packages/*` + `apps/web-app`）**实现，替代早期 Node.js 原型；最新启动与部署步骤见 [Web-Deployment.md](./Web-Deployment.md)。
+
 **版本 0.1 · 设计稿 · 2026-12-21**
 
 开发分支 `feature/web-player`，基线 `main@4e97749`。本文定义首版需求和验收方式。接口、目录、启动命令均为拟议方案，首版实现和实际启动步骤见[部署说明](Web-Deployment.md)。HTTP 与 SQLite 使用 Node.js 内置模块，Rust 负责音源，前端使用 Vue 组合式 API 管理状态。

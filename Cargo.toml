@@ -9,7 +9,9 @@ members = [
     "crates/lemusic-recommender",
     "crates/lemusic-importer",
     "crates/lemusic-core",
+    "crates/lemusic-http",
     "platforms/lemusic-platform-win",
+    "platforms/lemusic-platform-server",
     "apps/headless-cli",
     "apps/web-server",
     "apps/desktop-tauri/src-tauri",
@@ -50,7 +52,9 @@ lemusic-recognizer = { path = "crates/lemusic-recognizer" }
 lemusic-recommender = { path = "crates/lemusic-recommender" }
 lemusic-importer = { path = "crates/lemusic-importer" }
 lemusic-core = { path = "crates/lemusic-core" }
+lemusic-http = { path = "crates/lemusic-http" }
 lemusic-platform-win = { path = "platforms/lemusic-platform-win" }
+lemusic-platform-server = { path = "platforms/lemusic-platform-server" }
 
 [profile.release]
 opt-level = "s"

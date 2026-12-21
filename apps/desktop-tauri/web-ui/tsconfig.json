@@ -9,7 +9,21 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "lib": ["ES2021", "DOM", "DOM.Iterable"]
+    "lib": ["ES2021", "DOM", "DOM.Iterable"],
+    "paths": {
+      "@lemusic/core-sdk": ["../../../packages/core-sdk/src/index.ts"],
+      "@lemusic/playback-web": ["../../../packages/playback-web/src/index.ts"],
+      "@lemusic/app-state": ["../../../packages/app-state/src/index.ts"],
+      "@lemusic/ui-shared": ["../../../packages/ui-shared/src/index.ts"],
+      "vue": ["./node_modules/vue"],
+      "pinia": ["./node_modules/pinia"],
+      "lucide-vue-next": ["./node_modules/lucide-vue-next"]
+    }
   },
-  "include": ["src/**/*.ts", "src/**/*.vue"]
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.vue",
+    "../../../packages/*/src/**/*.ts",
+    "../../../packages/*/src/**/*.vue"
+  ]
 }

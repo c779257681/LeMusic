@@ -1,77 +1,103 @@
-use lemusic_domain::{DomainResult, QualityPreference};
-use lemusic_provider::BiliProvider;
-use serde_json::{json, Value};
-use tokio::io::{self, AsyncBufReadExt, BufReader};
-use tokio::time::{timeout, Duration};
+use std::path::PathBuf;
 
-async fn query(p: &BiliProvider, req: &Value) -> DomainResult<Value> {
-    let key = req["key"].as_str().unwrap_or_default();
-    match req["op"].as_str() {
-        Some("stream") => {
-            let s = p
-                .resolve_audio_stream(
-                    key,
-                    req["cid"].as_u64().unwrap_or_default(),
-                    QualityPreference::Balanced192k,
-                    None,
-                )
-                .await?;
-            let mut urls = vec![s.url];
-            urls.extend(s.backup_urls);
-            Ok(json!(urls))
-        }
-        Some("video") => {
-            let v = p.get_video_info(key).await?;
-            let parts: Vec<_> = v.pages.iter().map(|page| json!({
-                "bvid":v.bvid, "cid":page.cid, "cover_url":v.cover_url,
-                "title":if v.pages.len()>1 && !page.part_title.is_empty() { &page.part_title } else { &v.title },
-                "uploader":v.uploader, "duration_ms":page.duration_ms
-            })).collect();
-            Ok(json!(parts))
-        }
-        Some("charts") => Ok(json!(p.get_music_ranking(key.parse().unwrap_or(3)).await?)),
-        Some("search") => {
-            let mut hits = p
-                .search_videos(
-                    key,
-                    true,
-                    "totalrank",
-                    req["page"].as_u64().unwrap_or(1) as u32,
-                )
-                .await?;
-            hits.sort_by_key(|item| !item.is_preferred_label());
-            Ok(json!(hits))
-        }
-        _ => Ok(Value::Null),
-    }
-}
+use lemusic_core::LeMusicCore;
+use lemusic_http::{start_server, HttpServerConfig};
+use lemusic_platform_server::create_server_adapters;
 
-// Multiplex requests over stdin so a chart lookup cannot block playback.
+/// Standalone pure-Rust self-hosted LeMusic Web Server (NAS / Docker / Linux / Windows)
+/// 100% shares `crates/lemusic-core` with the desktop client — zero Node.js runtime required!
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = std::sync::Arc::new(BiliProvider::new()?);
-    let mut lines = BufReader::new(io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        let req: Value = serde_json::from_str(&line)?;
-        let p = provider.clone();
-        tokio::spawn(async move {
-            let result = timeout(Duration::from_secs(26), query(&p, &req)).await;
-            let response = match result {
-                Ok(Ok(data)) => json!({"id":req["id"],"data":data}),
-                Ok(Err(e)) => {
-                    let msg = e.to_string();
-                    let status =
-                        if msg.contains("-352") || msg.contains("-412") || msg.contains("429") {
-                            429
-                        } else {
-                            502
-                        };
-                    json!({"id":req["id"],"error":status})
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "lemusic_server=info,lemusic_http=info,lemusic_core=info".into()),
+        )
+        .init();
+
+    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8080);
+    let bind_addr = format!("{host}:{port}");
+
+    let data_dir = std::env::var_os("LEMUSIC_DATA_DIR")
+        .or_else(|| std::env::var_os("DATA_DIR"))
+        .map(PathBuf::from);
+    let master_key = std::env::var("LEMUSIC_MASTER_KEY").ok();
+    let access_password = std::env::var("LEMUSIC_ACCESS_PASSWORD")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let dist_dir = std::env::var_os("LEMUSIC_WEB_DIST")
+        .map(PathBuf::from)
+        .or_else(|| {
+            for candidate in ["apps/web-app/dist", "web-app/dist", "./dist"] {
+                let p = PathBuf::from(candidate);
+                if p.join("index.html").exists() {
+                    return Some(p);
                 }
-                Err(_) => json!({"id":req["id"],"error":504}),
-            };
-            println!("{}", response);
+            }
+            None
         });
+
+    let adapters = create_server_adapters(data_dir, master_key.as_deref())?;
+    let core = LeMusicCore::new(adapters)?;
+    core.start_background_tasks();
+
+    let mut handle = start_server(
+        core,
+        HttpServerConfig {
+            bind_addr: bind_addr.clone(),
+            dist_dir: dist_dir.clone(),
+            access_password: access_password.clone(),
+            mode: "server".to_string(),
+            remote_control_enabled: false,
+        },
+    )
+    .await?;
+
+    tracing::info!(
+        "LeMusic Server 已启动: http://{} (鉴权={}, 前端目录={:?})",
+        handle.local_addr,
+        if access_password.is_some() {
+            "已开启访问口令"
+        } else {
+            "未设置口令"
+        },
+        dist_dir
+    );
+    if host != "127.0.0.1" && host != "localhost" && access_password.is_none() {
+        tracing::warn!(
+            "检测到监听非本机地址 ({host}) 且未设置 LEMUSIC_ACCESS_PASSWORD，公网部署强烈建议配置访问口令！"
+        );
     }
+
+    wait_for_shutdown().await;
+    tracing::info!("收到退出信号，正在优雅关闭 LeMusic Server...");
+    handle.shutdown();
     Ok(())
+}
+
+async fn wait_for_shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

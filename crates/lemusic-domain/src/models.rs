@@ -526,3 +526,45 @@ pub struct CacheStats {
     pub cache_dir: String,
     pub is_portable: bool,
 }
+
+/// Prepared audio stream descriptor for Web / remote clients (HTTP 206 Range playback)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedAudioTrack {
+    pub track: Track,
+    pub cache_key: String,
+    pub stream_url: String,
+    pub mime_type: String,
+    pub quality: QualityTier,
+    pub available_qualities: Vec<QualityTier>,
+    pub total_bytes: u64,
+    pub waveform_peaks: Vec<f32>,
+}
+
+/// Playback telemetry reported by independent Web / mobile players back to Core SQLite
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackReport {
+    pub track: Track,
+    pub listen_ms: u64,
+    pub completion_rate: f32,
+    pub event_type: PlayEventType,
+}
+
+/// Gateway health and capability discovery response
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerHealth {
+    pub ok: bool,
+    pub version: String,
+    pub mode: String, // "server" | "desktop-host"
+    pub remote_control_enabled: bool,
+    pub auth_required: bool,
+    pub authenticated: bool,
+}
+
+/// Status of optional Desktop-embedded LAN Web Companion server
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanServerStatus {
+    pub running: bool,
+    pub bind_addr: String,
+    pub urls: Vec<String>,
+    pub auth_required: bool,
+}

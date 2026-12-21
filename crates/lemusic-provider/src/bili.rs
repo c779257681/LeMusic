@@ -86,6 +86,70 @@ impl BiliProvider {
         &self.public_client
     }
 
+    /// SSRF-safe cover image proxy strictly restricted to Bilibili image hosts (*.hdslb.com / *.bilibili.com)
+    pub async fn fetch_bili_image(&self, raw_url: &str) -> DomainResult<(Vec<u8>, String)> {
+        let mut parsed =
+            Url::parse(raw_url).map_err(|e| DomainError::InvalidInput(format!("非法图片地址: {e}")))?;
+        match parsed.scheme() {
+            "http" => {
+                let _ = parsed.set_scheme("https");
+            }
+            "https" => {}
+            other => {
+                return Err(DomainError::InvalidInput(format!(
+                    "不支持的图片协议: {other}"
+                )));
+            }
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+            return Err(DomainError::InvalidInput("拒绝带认证或自定义端口的图片地址".into()));
+        }
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let allowed = host == "hdslb.com"
+            || host.ends_with(".hdslb.com")
+            || host == "bilibili.com"
+            || host.ends_with(".bilibili.com");
+        if !allowed {
+            return Err(DomainError::InvalidInput(format!(
+                "安全策略拦截：仅允许代理 B 站图床域名 ({host})"
+            )));
+        }
+
+        let res = self
+            .public_client
+            .get(parsed)
+            .header(REFERER, BILI_REFERER)
+            .header(USER_AGENT, BROWSER_UA)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+            .map_err(|e| DomainError::Network(e.to_string()))?;
+
+        if !res.status().is_success() {
+            return Err(DomainError::Network(format!(
+                "拉取封面图片失败: HTTP {}",
+                res.status()
+            )));
+        }
+        let content_type = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("image/jpeg")
+            .to_string();
+        if !content_type.to_ascii_lowercase().starts_with("image/") {
+            return Err(DomainError::InvalidInput("目标响应不是有效图片".into()));
+        }
+        let bytes = res
+            .bytes()
+            .await
+            .map_err(|e| DomainError::Network(e.to_string()))?;
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(DomainError::InvalidInput("图片体积超过 8MB 上限".into()));
+        }
+        Ok((bytes.to_vec(), content_type))
+    }
+
     pub fn set_credentials(&self, creds: Option<BiliCredentials>) {
         *self.credentials.write() = creds;
         // Refresh WBI keys when auth state changes

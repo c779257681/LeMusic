@@ -1,15 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::net::UdpSocket;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use lemusic_core::LeMusicCore;
 use lemusic_domain::{
     AppCommand, AppSettings, AudioDeviceInfo, AuthState, BiliFavFolder, CacheStats, CoreEvent,
-    EventSink, ImportJob, ImportJobItem, PlayerSnapshot, Playlist, PlaylistDetail,
-    QrLoginPollResult, QrLoginSession, RecommendationFeedbackEntry, RecommendationItem,
-    TasteProfileSummary, Track,
+    EventSink, ImportJob, ImportJobItem, LanServerStatus, PlaybackReport, PlayerSnapshot, Playlist,
+    PlaylistDetail, PreparedAudioTrack, QrLoginPollResult, QrLoginSession, QualityTier,
+    RecommendationFeedbackEntry, RecommendationItem, TasteProfileSummary, Track,
 };
+use lemusic_http::{start_server, HttpServerConfig, HttpServerHandle};
 use lemusic_platform_win::create_windows_adapters;
+use parking_lot::Mutex;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -25,14 +29,53 @@ impl EventSink for TauriEventSink {
     }
 }
 
+struct LanServerState {
+    handle: Option<HttpServerHandle>,
+    bind_addr: String,
+    urls: Vec<String>,
+    auth_required: bool,
+}
+
 struct AppState {
     core: Arc<LeMusicCore>,
+    lan: Mutex<LanServerState>,
 }
 
 type CmdResult<T> = Result<T, String>;
 
 fn map_err(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+fn detect_lan_ipv4() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    Some(sock.local_addr().ok()?.ip().to_string())
+}
+
+fn resolve_web_dist_dir() -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("LEMUSIC_WEB_DIST").map(PathBuf::from) {
+        if env_dir.join("index.html").exists() {
+            return Some(env_dir);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in ["web-app/dist", "web-app", "dist"] {
+                let p = dir.join(rel);
+                if p.join("index.html").exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    for rel in ["apps/web-app/dist", "../web-app/dist", "../../web-app/dist"] {
+        let p = PathBuf::from(rel);
+        if p.join("index.html").exists() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 // ---- Thin IPC Command Forwarding (ZERO business logic in shell) ----
@@ -99,6 +142,20 @@ async fn get_daily_recommendations(
 }
 
 #[tauri::command]
+async fn next_fm_tracks(
+    state: State<'_, AppState>,
+    count: usize,
+    seed_bvid: Option<String>,
+    exclude_ids: Vec<String>,
+) -> CmdResult<Vec<RecommendationItem>> {
+    state
+        .core
+        .next_fm_tracks(count, seed_bvid.as_deref(), &exclude_ids)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 async fn get_music_ranking(state: State<'_, AppState>, rid: u32) -> CmdResult<Vec<Track>> {
     state.core.get_music_ranking(rid).await.map_err(map_err)
 }
@@ -117,6 +174,11 @@ fn get_playlist_detail(
         .core
         .get_playlist_detail(&playlist_id)
         .map_err(map_err)
+}
+
+#[tauri::command]
+fn get_track(state: State<'_, AppState>, track_id: String) -> CmdResult<Option<Track>> {
+    state.core.get_track(&track_id).map_err(map_err)
 }
 
 #[tauri::command]
@@ -169,6 +231,108 @@ fn export_backup_json(state: State<'_, AppState>) -> CmdResult<String> {
     state.core.export_backup_json().map_err(map_err)
 }
 
+#[tauri::command]
+async fn prepare_track_audio(
+    state: State<'_, AppState>,
+    track: Track,
+    quality_override: Option<QualityTier>,
+    allow_flac: bool,
+) -> CmdResult<PreparedAudioTrack> {
+    state
+        .core
+        .prepare_track_audio(track, quality_override, allow_flac)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn report_playback_event(state: State<'_, AppState>, report: PlaybackReport) -> CmdResult<()> {
+    state
+        .core
+        .record_external_playback_event(report)
+        .map_err(map_err)
+}
+
+// ---- Optional Desktop-Embedded LAN Web Companion (Topology B) ----
+
+#[tauri::command]
+fn get_lan_server_status(state: State<'_, AppState>) -> LanServerStatus {
+    let lan = state.lan.lock();
+    LanServerStatus {
+        running: lan.handle.is_some(),
+        bind_addr: lan.bind_addr.clone(),
+        urls: lan.urls.clone(),
+        auth_required: lan.auth_required,
+    }
+}
+
+#[tauri::command]
+async fn start_lan_server(
+    state: State<'_, AppState>,
+    port: Option<u16>,
+    password: Option<String>,
+) -> CmdResult<LanServerStatus> {
+    {
+        let mut lan = state.lan.lock();
+        if let Some(mut old) = lan.handle.take() {
+            old.shutdown();
+        }
+    }
+
+    let listen_port = port.unwrap_or(19730);
+    let bind_addr = format!("0.0.0.0:{listen_port}");
+    let clean_pw = password.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let auth_required = clean_pw.is_some();
+
+    let handle = start_server(
+        Arc::clone(&state.core),
+        HttpServerConfig {
+            bind_addr: bind_addr.clone(),
+            dist_dir: resolve_web_dist_dir(),
+            access_password: clean_pw,
+            mode: "desktop-host".to_string(),
+            remote_control_enabled: true,
+        },
+    )
+    .await
+    .map_err(map_err)?;
+
+    let mut urls = vec![format!("http://127.0.0.1:{listen_port}")];
+    if let Some(ip) = detect_lan_ipv4() {
+        urls.insert(0, format!("http://{ip}:{listen_port}"));
+    }
+
+    let status = LanServerStatus {
+        running: true,
+        bind_addr: bind_addr.clone(),
+        urls: urls.clone(),
+        auth_required,
+    };
+
+    let mut lan = state.lan.lock();
+    lan.handle = Some(handle);
+    lan.bind_addr = bind_addr;
+    lan.urls = urls;
+    lan.auth_required = auth_required;
+    Ok(status)
+}
+
+#[tauri::command]
+fn stop_lan_server(state: State<'_, AppState>) -> LanServerStatus {
+    let mut lan = state.lan.lock();
+    if let Some(mut h) = lan.handle.take() {
+        h.shutdown();
+    }
+    lan.urls.clear();
+    lan.auth_required = false;
+    LanServerStatus {
+        running: false,
+        bind_addr: lan.bind_addr.clone(),
+        urls: vec![],
+        auth_required: false,
+    }
+}
+
 // ---- Windows Desktop Lyrics & Window Shell Helpers ----
 
 #[tauri::command]
@@ -210,7 +374,6 @@ fn open_external_url(url: String) -> CmdResult<()> {
 fn main() {
     tracing_subscriber::fmt::init();
 
-    // Write unexpected release panics to local crash.log for easy diagnosis
     std::panic::set_hook(Box::new(|info| {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -228,9 +391,14 @@ fn main() {
     tauri::Builder::default()
         .manage(AppState {
             core: Arc::clone(&core),
+            lan: Mutex::new(LanServerState {
+                handle: None,
+                bind_addr: "0.0.0.0:19730".into(),
+                urls: vec![],
+                auth_required: false,
+            }),
         })
         .setup(move |app| {
-            // 1. Register Tauri event sink & start core background tasks INSIDE Tauri's Tokio runtime
             core_setup.register_sink(Arc::new(TauriEventSink {
                 app: app.handle().clone(),
             }));
@@ -239,14 +407,12 @@ fn main() {
                 core_bg.start_background_tasks();
             });
 
-            // 2. Attach main window HWND to Windows SMTC
             if let Some(main_win) = app.get_webview_window("main") {
                 #[cfg(target_os = "windows")]
                 if let Ok(hwnd) = main_win.hwnd() {
                     win_media.attach_hwnd(hwnd.0 as *mut std::ffi::c_void);
                 }
 
-                // Minimize to tray instead of quitting when user clicks X
                 let win_clone = main_win.clone();
                 main_win.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
@@ -256,11 +422,13 @@ fn main() {
                 });
             }
 
-            // 3. System Tray Menu (QQ Music desktop style)
-            let show_item = MenuItem::with_id(app, "show", "显示 LeMusic 主界面", true, None::<&str>)?;
-            let toggle_play = MenuItem::with_id(app, "toggle_play", "播放 / 暂停", true, None::<&str>)?;
+            let show_item =
+                MenuItem::with_id(app, "show", "显示 LeMusic 主界面", true, None::<&str>)?;
+            let toggle_play =
+                MenuItem::with_id(app, "toggle_play", "播放 / 暂停", true, None::<&str>)?;
             let next_item = MenuItem::with_id(app, "next", "下一首", true, None::<&str>)?;
-            let lyric_item = MenuItem::with_id(app, "lyric", "显示 / 隐藏桌面歌词", true, None::<&str>)?;
+            let lyric_item =
+                MenuItem::with_id(app, "lyric", "显示 / 隐藏桌面歌词", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 LeMusic", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
@@ -329,9 +497,11 @@ fn main() {
             list_bili_favs,
             search_or_parse,
             get_daily_recommendations,
+            next_fm_tracks,
             get_music_ranking,
             get_playlists,
             get_playlist_detail,
+            get_track,
             get_recent_tracks,
             get_taste_summary,
             list_recommendation_feedback,
@@ -341,6 +511,11 @@ fn main() {
             get_settings,
             get_cache_stats,
             export_backup_json,
+            prepare_track_audio,
+            report_playback_event,
+            get_lan_server_status,
+            start_lan_server,
+            stop_lan_server,
             toggle_desktop_lyric,
             set_lyric_click_through,
             open_external_url,

@@ -4,6 +4,12 @@ services:
     image: lemusic-web:local
     restart: unless-stopped
     init: true
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      LEMUSIC_DATA_DIR: "/data"
+      LEMUSIC_ACCESS_PASSWORD: "${LEMUSIC_ACCESS_PASSWORD:-}"
+      LEMUSIC_MASTER_KEY: "${LEMUSIC_MASTER_KEY:-}"
     ports:
       - "${LEMUSIC_BIND:-127.0.0.1}:${LEMUSIC_PORT:-8080}:8080"
     volumes:
@@ -12,5 +18,6 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
 volumes:
   music-data:

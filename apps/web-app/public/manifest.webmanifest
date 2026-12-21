@@ -1,0 +1,18 @@
+{
+  "name": "LeMusic 智能音乐播放器",
+  "short_name": "LeMusic",
+  "description": "多端共享 Rust 核心的 B 站高音质智能音乐播放器（支持 PC 与手机 PWA）",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#171718",
+  "theme_color": "#1ECE9A",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

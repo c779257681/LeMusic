@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { Play, Pause, SkipBack, SkipForward, Lock, X } from "lucide-vue-next";
-import { transport } from "../transport/coreTransport";
-import type { PlaybackStatus } from "../types/core";
+import { getShell, getTransport } from "@lemusic/app-state";
+import type { PlaybackStatus } from "@lemusic/core-sdk";
+
+const transport = getTransport();
+const shell = getShell();
 
 const lyricText = ref("LeMusic · 桌面悬浮歌词");
 const subText = ref("");
@@ -24,11 +27,7 @@ onMounted(async () => {
       status.value = ev.data.status;
       if (ev.data.current_track) {
         subText.value = `${ev.data.current_track.title} - ${ev.data.current_track.artist}`;
-        if (ev.data.current_lyric_line) {
-          lyricText.value = ev.data.current_lyric_line;
-        } else {
-          lyricText.value = subText.value;
-        }
+        lyricText.value = ev.data.current_lyric_line || subText.value;
       }
     } else if (ev.event === "progress_tick" && ev.data.lyric_line) {
       lyricText.value = ev.data.lyric_line;
@@ -38,7 +37,7 @@ onMounted(async () => {
 
 async function lockClickThrough() {
   locked.value = true;
-  await transport.setLyricClickThrough(true);
+  await shell.setLyricClickThrough?.(true);
 }
 </script>
 
@@ -48,7 +47,6 @@ async function lockClickThrough() {
     :class="locked ? 'bg-transparent' : 'hover:bg-black/45'"
     data-tauri-drag-region
   >
-    <!-- Hover Toolbar (hidden when click-through locked) -->
     <div
       v-if="!locked"
       class="opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-3 mb-1 px-3 py-1 rounded-full bg-black/60 text-white text-xs"
@@ -63,12 +61,8 @@ async function lockClickThrough() {
       <button @click="transport.dispatch({ type: 'next_track' })" class="hover:text-[#1ECE9A] cursor-pointer">
         <SkipForward class="w-3.5 h-3.5" />
       </button>
-      <button @click="fontSize = Math.max(18, fontSize - 2)" class="hover:text-[#1ECE9A] cursor-pointer">
-        A-
-      </button>
-      <button @click="fontSize = Math.min(44, fontSize + 2)" class="hover:text-[#1ECE9A] cursor-pointer">
-        A+
-      </button>
+      <button @click="fontSize = Math.max(18, fontSize - 2)" class="hover:text-[#1ECE9A] cursor-pointer">A-</button>
+      <button @click="fontSize = Math.min(44, fontSize + 2)" class="hover:text-[#1ECE9A] cursor-pointer">A+</button>
       <button
         @click="lockClickThrough"
         class="hover:text-amber-300 flex items-center gap-1 cursor-pointer"
@@ -76,12 +70,11 @@ async function lockClickThrough() {
       >
         <Lock class="w-3.5 h-3.5" /> 穿透
       </button>
-      <button @click="transport.toggleDesktopLyric()" class="hover:text-rose-400 cursor-pointer">
+      <button @click="shell.toggleDesktopLyric?.()" class="hover:text-rose-400 cursor-pointer">
         <X class="w-3.5 h-3.5" />
       </button>
     </div>
 
-    <!-- Crisp Outlined Emerald Desktop Lyric Line -->
     <div
       class="font-bold text-center leading-tight truncate max-w-full pointer-events-none"
       :style="{

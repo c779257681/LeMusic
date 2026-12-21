@@ -1,45 +1,48 @@
 # LeMusic
 
-**Web 播放器**　手机和电脑可共用同一个自建服务。运行 `docker compose up -d --build`，详见[部署说明](docs/Web-Deployment.md)与[项目书](docs/LeMusic-Web.md)。
+**一核多端（桌面客户端 + PC / 手机自适应网页端）** 的哔哩哔哩音源智能音乐播放器：100% 共享纯 Rust 核心引擎（`crates/lemusic-*`），前端基于 Vue 3 Monorepo（`packages/*`）实现三端高复用。
 
-## Windows 桌面版
-
-Windows 首发、**单一纯 `.exe` 可执行文件**、100% 纯客户端（零自有服务端）、界面风格参考 **QQ 音乐桌面版** 的哔哩哔哩音源智能音乐播放器。
+- **Windows 桌面客户端**：单一纯 `LeMusic.exe`（Tauri 2 + WASAPI 无损直出 + 桌面鼠标穿透歌词 + SMTC + 可选局域网伴侣主机），零自有商业服务器；
+- **PC & 手机网页端 / PWA**：纯 Rust `lemusic-server` 自托管（Docker / NAS / 本机），浏览器本地流式播放（HTTP `206 Partial Content` + Media Session 锁屏/蓝牙线控 + AI 自动裁剪跳过 + 统一推荐画像），连接桌面伴侣时还可无线遥控电脑音箱。
 
 ## 核心特性
-- **纯单文件 `LeMusic.exe`**：Tauri 2 + 全静态编译 Rust 核心，零外挂 `.dll`、免安装、无注册表污染；在 `.exe` 同级目录放置空文件 `portable` 即可自动切换为 U 盘便携模式。
-- **核心与界面彻底松耦合（六边形架构）**：
-  - `crates/lemusic-*`：100% 平台无关、UI 无关纯 Rust 核心引擎；
-  - `platforms/lemusic-platform-win`：Windows 原生适配器（WASAPI 自动重采样、SMTC 媒体控制、Windows Credential Manager DPAPI 加密凭据、桌面穿透歌词窗口）；
-  - `apps/desktop-tauri`：薄桥接壳子 + QQ 音乐风 Vue 3 前端（通过 `CoreTransport` 抽象解耦）；
-  - `apps/headless-cli`：脱离界面的无头命令行验证工具。
-- **B 站个人账号扫码登录与高音质解锁**：游客 64K/132K → 普通账号稳定解锁 **192K HQ** → 大会员解锁 **Hi-Res 无损 FLAC（`30251`）**，支持同步公开/私密收藏夹及一键点赞原视频。
+- **核心与多端彻底松耦合（六边形架构）**：
+  - `crates/lemusic-*`：100% 平台无关、UI 无关纯 Rust 核心引擎（B 站 WBI/扫码/DASH、SQLite WAL + LRU 缓存、端侧自动音乐识别、智能推荐、跨平台歌单导入）；
+  - `crates/lemusic-http`：可复用纯 Rust HTTP/1.1 + WebSocket + `206 Range` 音频流 + 防 SSRF 封面代理 + 口令鉴权网关（同时驱动 `apps/web-server` 与桌面端局域网伴侣）；
+  - `platforms/lemusic-platform-win` / `platforms/lemusic-platform-server`：Windows 原生适配（WASAPI / SMTC / DPAPI）与无头服务端适配（AES-256-GCM 凭据加密）；
+  - `packages/*`：前端共享 Monorepo（`@lemusic/core-sdk`、`@lemusic/playback-web`、`@lemusic/app-state`、`@lemusic/ui-shared`）；
+  - `apps/desktop-tauri`、`apps/web-app`、`apps/web-server`、`apps/headless-cli`：四大薄壳终端产物。
+- **B 站个人账号扫码登录与高音质解锁**：游客 64K/132K → 普通账号稳定解锁 **192K HQ** → 大会员解锁 **Hi-Res 无损 FLAC（`30251`）**，支持同步公开/私密收藏夹及一键点赞原视频；凭据经系统凭据管理器或服务端 AES-256-GCM 加密存储，绝不暴露给浏览器 JS。
 - **端侧自动音乐识别**：L1 B 站章节/简介/评论空降时间轴 + L2 纯 Rust 端侧音频音乐片段检测与 32 维声学向量提取，自动跳过片头废话与片尾三连、支持歌回长视频一键拆歌单、自动清洗标题并按裁剪起点补偿同步歌词偏移。
-- **每日推荐和私人漫游 FM** 只选取指定音乐厂牌的投稿。首次使用需要联网建立本地曲库，账号无法验证或曲库不足时可能少于 30 首。普通搜索、导入和音乐馆热榜独立运行。
-- **调整推荐** 可在播放器和推荐列表中选择多推荐、少推荐、减少歌手或屏蔽歌曲，在推荐页的“管理推荐反馈”中撤销。每日歌单按本地日期更新，点“换一批”可提前刷新。FM 会在手动切歌时重新排序。
-- **本地画像** 根据收藏、歌单、搜索点播、完播和跳过记录计算。标签来自标题、简介、B 站标签和已有歌词的关键词匹配，声学相似度仅适用于已分析的曲目。曲库后台分页补全，只同步元数据。
-- **跨平台歌单导入工作台**：支持网易云 / QQ 音乐 / Spotify 公开歌单链接及文字歌单 / M3U8 / CSV / JSON 导入，100 分制多维加权算法自动匹配 B 站音源并剔除教学/鬼畜/解说，支持 Top 5 候选试听切换与断点续传。
+- **每日推荐和私人漫游 FM**：基于本地三层时间衰减画像与指定音乐厂牌高纯净本地曲库离线排序；网页端听歌完播/跳过行为实时回流同一 SQLite，多端画像完全同步。支持多推荐、少推荐、减少歌手、屏蔽歌曲及撤销管理。
+- **跨平台歌单导入工作台**：支持网易云 / QQ 音乐 / Spotify 公开歌单链接及文字歌单 / M3U8 / CSV / JSON 导入，100 分制多维加权算法自动匹配 B 站音源，支持 Top 5 候选试听切换与断点续传。
 
 ## 开发与编译
 
 ```powershell
-# 1. 构建前端静态资源
+# 1. 构建桌面端前端 & PC/手机网页端静态资源
 npm.cmd --prefix apps\desktop-tauri\web-ui run build
+npm.cmd --prefix apps\web-app run build
 
-# 2. 运行核心单元测试
+# 2. 运行全工作区单元测试与 HTTP/WebSocket 集成测试
 cargo test --workspace
 
-# 3. 编译单文件发布版 LeMusic.exe
+# 3. 编译单文件桌面版 LeMusic.exe
 cargo build --release -p lemusic
 # 输出产物：target\release\LeMusic.exe
+
+# 4. 启动纯 Rust 自托管网页服务端（或使用 docker compose up -d --build）
+cargo run --release -p lemusic-server
 ```
 
 ## 项目文档
-- 完整项目规划书：[LeMusic项目书.md](./LeMusic项目书.md)
+- 完整产品与桌面核心项目书：[LeMusic项目书.md](./LeMusic项目书.md)
+- 多端架构设计文档（桌面端 + PC/手机网页端）：[docs/多端架构设计文档.md](./docs/多端架构设计文档.md)
+- 网页端与 Docker 部署指南：[docs/Web-Deployment.md](./docs/Web-Deployment.md)
 
 ## 歌词匹配
 
-开启播放时自动识别后，已有歌词直接从本地读取，缺失时在后台查找。右侧识别面板可修改歌名和歌手、微调偏移或强制重新识别。只改偏移会保留歌词。拆分合集后，各曲目独立查找并保存歌词。
+开启播放时自动识别后，已有歌词直接从本地读取，缺失时在后台查找。右侧/底部识别面板可修改歌名和歌手、微调偏移或强制重新识别。只改偏移会保留歌词。拆分合集后，各曲目独立查找并保存歌词。
 
 查询会把曲名、歌手及必要的时长信息发送给网易云音乐、QQ 音乐、酷狗和 LRCLIB。第三方请求不带 B 站账号凭据。接口可用性及收录范围可能变化。匹配时核对歌名、歌手、时长和版本，优先选用同步歌词。若 B 站提供字幕，可用多句一致的时间点校时，或在缺少同步歌词时显示字幕。字幕可能含对白。仅有纯文本时可在沉浸播放器阅读。
 

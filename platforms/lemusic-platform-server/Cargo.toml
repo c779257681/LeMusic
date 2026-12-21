@@ -1,0 +1,15 @@
+[package]
+name = "lemusic-platform-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lemusic-domain.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+ring = "0.17"
+sha2 = "0.10"
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
