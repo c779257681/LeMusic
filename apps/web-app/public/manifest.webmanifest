@@ -1,7 +1,7 @@
 {
-  "name": "LeMusic 智能音乐播放器",
+  "name": "LeMusic",
   "short_name": "LeMusic",
-  "description": "多端共享 Rust 核心的 B 站高音质智能音乐播放器（支持 PC 与手机 PWA）",
+  "description": "高音质智能音乐播放器",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

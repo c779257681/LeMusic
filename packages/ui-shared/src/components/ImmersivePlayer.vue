@@ -152,7 +152,7 @@ function onScrub(e: Event) {
           <div class="w-full text-center space-y-1">
             <h2 class="text-xl font-bold truncate">{{ track.title }}</h2>
             <p class="text-xs text-white/70 truncate">
-              {{ track.artist }} · {{ track.album || "哔哩哔哩音源" }}
+              {{ track.artist }}<template v-if="track.album && track.album !== 'B站音乐'"> · {{ track.album }}</template>
             </p>
             <p class="text-xs text-[#1ECE9A] truncate pt-2 min-h-[24px]">
               {{ snap.current_lyric_line || "轻点封面查看同步歌词" }}
@@ -224,7 +224,7 @@ function onScrub(e: Event) {
           <div class="mb-5">
             <h2 class="text-2xl font-bold tracking-tight truncate">{{ track.title }}</h2>
             <p class="text-sm text-white/65 mt-1">
-              {{ track.artist }} · {{ track.album || "哔哩哔哩音源" }}
+              {{ track.artist }}<template v-if="track.album && track.album !== 'B站音乐'"> · {{ track.album }}</template>
             </p>
           </div>
 

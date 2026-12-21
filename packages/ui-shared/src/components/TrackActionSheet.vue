@@ -50,7 +50,11 @@ function addToPlaylist(playlistId: string) {
           <div class="text-sm font-bold text-[var(--lm-text)] truncate">{{ entry.track.title }}</div>
           <div class="text-xs text-[var(--lm-text-muted)] truncate">{{ entry.track.artist }}</div>
         </div>
-        <button @click="close" class="w-9 h-9 flex items-center justify-center rounded-full hover:bg-[var(--lm-surface-hover)]">
+        <button
+          @click="close"
+          aria-label="关闭"
+          class="w-9 h-9 flex items-center justify-center rounded-full hover:bg-[var(--lm-surface-hover)]"
+        >
           <X class="w-4 h-4" />
         </button>
       </div>
@@ -123,7 +127,7 @@ function addToPlaylist(playlistId: string) {
           "
           class="w-full flex items-center gap-3 px-3 py-3 rounded-xl hover:bg-[var(--lm-surface-hover)] text-sm text-[var(--lm-text)]"
         >
-          <ExternalLink class="w-4 h-4" /> 前往 B 站原视频
+          <ExternalLink class="w-4 h-4" /> 打开原页面
         </button>
         <template v-if="entry.showDislike">
           <button

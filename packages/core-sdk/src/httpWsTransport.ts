@@ -272,6 +272,14 @@ export class HttpWsTransport implements CoreTransport {
   resolveCoverUrl(rawUrl: string): string {
     if (!rawUrl) return "";
     if (rawUrl.startsWith("/api/")) return `${this.baseUrl}${rawUrl}`;
+    if (rawUrl.startsWith("//")) return `https:${rawUrl}`;
+    if (rawUrl.startsWith("http://")) return `https://${rawUrl.slice("http://".length)}`;
+    return rawUrl;
+  }
+
+  resolveProxyCoverUrl(rawUrl: string): string {
+    if (!rawUrl) return "";
+    if (rawUrl.startsWith("/api/")) return `${this.baseUrl}${rawUrl}`;
     try {
       const u = new URL(rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl);
       const host = u.hostname.toLowerCase();

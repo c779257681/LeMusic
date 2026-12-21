@@ -118,9 +118,12 @@ export class WebAudioPlaybackEngine {
     this.audio.preload = "auto";
     this.audio.crossOrigin = "use-credentials";
 
-    const savedVol = Number(localStorage.getItem(VOL_STORAGE_KEY));
-    if (Number.isFinite(savedVol) && savedVol >= 0 && savedVol <= 1) {
-      this.volume = savedVol;
+    const rawVol = localStorage.getItem(VOL_STORAGE_KEY);
+    if (rawVol !== null) {
+      const savedVol = Number(rawVol);
+      if (Number.isFinite(savedVol) && savedVol >= 0 && savedVol <= 1) {
+        this.volume = savedVol;
+      }
     }
     const savedMode = localStorage.getItem(MODE_STORAGE_KEY) as RepeatMode | null;
     if (
@@ -797,7 +800,9 @@ export class WebAudioPlaybackEngine {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
     const cur = this.currentTrack();
     if (!cur || typeof MediaMetadata === "undefined") return;
-    const cover = this.transport.resolveCoverUrl(cur.cover_url);
+    const cover = this.transport.resolveProxyCoverUrl
+      ? this.transport.resolveProxyCoverUrl(cur.cover_url)
+      : this.transport.resolveCoverUrl(cur.cover_url);
     navigator.mediaSession.metadata = new MediaMetadata({
       title: cur.title,
       artist: cur.artist,

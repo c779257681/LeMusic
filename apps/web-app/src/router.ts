@@ -100,9 +100,9 @@ export function useWebUrlRouter() {
   );
 
   window.addEventListener("popstate", onPopState);
-  void applyLocation();
 
   return {
+    applyLocation,
     back: () => window.history.back(),
     forward: () => window.history.forward(),
     dispose: () => window.removeEventListener("popstate", onPopState),

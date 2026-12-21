@@ -234,7 +234,7 @@ function playAll(tracks: Track[]) {
   <!-- VIEW 2: Music Hall -->
   <div v-else-if="store.activeView === 'music_hall'" class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <h1 class="text-xl md:text-2xl font-extrabold text-[var(--lm-text)]">音乐馆 · B 站音乐热榜</h1>
+      <h1 class="text-xl md:text-2xl font-extrabold text-[var(--lm-text)]">音乐馆</h1>
       <button
         @click="playAll(store.rankingTracks)"
         class="px-4 py-1.5 rounded-full bg-[var(--lm-accent)] hover:bg-[var(--lm-accent-hover)] text-white text-xs font-semibold flex items-center gap-1 cursor-pointer"
@@ -243,7 +243,7 @@ function playAll(tracks: Track[]) {
       </button>
     </div>
 
-    <div class="flex items-center gap-2 overflow-x-auto pb-1 whitespace-nowrap">
+    <div class="flex items-center gap-2 overflow-x-auto pb-1 whitespace-nowrap no-scrollbar">
       <button
         v-for="ch in MUSIC_CHANNELS"
         :key="ch.rid"
@@ -260,7 +260,7 @@ function playAll(tracks: Track[]) {
     </div>
 
     <div v-if="store.loadingRanking" class="py-12 text-center text-xs text-[var(--lm-text-muted)]">
-      正在拉取 B 站音乐区排行榜...
+      正在加载音乐排行榜...
     </div>
     <TrackList v-else :tracks="store.rankingTracks" />
   </div>
@@ -355,7 +355,7 @@ function playAll(tracks: Track[]) {
 
     <div class="space-y-2">
       <div class="flex items-center justify-between">
-        <h2 class="text-sm font-bold text-[var(--lm-text)]">B 站收藏夹</h2>
+        <h2 class="text-sm font-bold text-[var(--lm-text)]">同步收藏夹</h2>
         <button
           @click="store.authState.status === 'logged_in' ? store.refreshBiliFavs() : (store.showQrModal = true)"
           class="text-xs text-[var(--lm-accent)]"
@@ -368,7 +368,7 @@ function playAll(tracks: Track[]) {
         @click="store.showQrModal = true"
         class="p-3 rounded-xl bg-[var(--lm-surface)] border border-dashed border-[var(--lm-border)] text-xs text-[var(--lm-text-secondary)]"
       >
-        扫码登录同步公开/私密 B 站收藏夹并解锁高音质 →
+        扫码登录同步收藏夹并解锁高音质 →
       </div>
       <div v-else class="space-y-1.5">
         <button
@@ -414,7 +414,7 @@ function playAll(tracks: Track[]) {
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="min-w-0">
         <h2 class="text-lg md:text-xl font-bold text-[var(--lm-text)] truncate">
-          {{ store.searchQuery ? `搜索：“${store.searchQuery}”` : "搜索 B 站音乐" }}
+          {{ store.searchQuery ? `搜索：“${store.searchQuery}”` : "搜索音乐" }}
         </h2>
         <p class="text-xs text-[var(--lm-text-muted)] mt-0.5">
           共找到 {{ store.searchResults.length }} 条（支持直接粘贴多 P 视频 BV 号与收藏夹链接）
@@ -441,7 +441,7 @@ function playAll(tracks: Track[]) {
     </div>
 
     <div v-if="store.loadingSearch" class="py-14 text-center text-xs text-[var(--lm-text-muted)]">
-      正在通过 WBI 签名接口检索 B 站音源...
+      正在搜索曲目...
     </div>
     <TrackList v-else :tracks="store.searchResults" />
   </div>
@@ -473,7 +473,7 @@ function playAll(tracks: Track[]) {
           <span class="px-2 py-0.5 rounded text-[11px] font-semibold bg-[var(--lm-accent-soft)] text-[var(--lm-accent)] shrink-0">
             {{
               store.currentPlaylistDetail.playlist.origin_type === "bili_fav"
-                ? "B站收藏夹"
+                ? "同步收藏夹"
                 : store.currentPlaylistDetail.playlist.origin_type === "imported"
                   ? "跨平台迁移"
                   : "歌单"
@@ -599,7 +599,7 @@ function playAll(tracks: Track[]) {
   </div>
 
   <!-- Toast Stack -->
-  <div class="fixed top-16 right-4 md:right-6 z-50 space-y-2 pointer-events-none max-w-[calc(100vw-2rem)]">
+  <div class="fixed bottom-20 md:bottom-24 right-4 md:right-6 z-50 space-y-2 pointer-events-none max-w-[calc(100vw-2rem)]">
     <div
       v-for="t in store.toasts"
       :key="t.id"

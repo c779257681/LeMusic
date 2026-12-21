@@ -162,7 +162,7 @@ function splitToPlaylist() {
         <!-- Tab 2: AI Auto Recognition & Trim -->
         <div v-else class="flex-1 overflow-y-auto p-4 space-y-4">
           <div v-if="!curTrack" class="py-12 text-center text-xs text-[var(--lm-text-muted)]">
-            播放任意 B 站视频后，将自动完成纯音乐区间识别与歌名清洗
+            播放任意歌曲后，将自动完成纯音乐区间识别与歌名清洗
           </div>
 
           <template v-else>

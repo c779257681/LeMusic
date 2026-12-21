@@ -1,4 +1,4 @@
-const CACHE_NAME = "lemusic-shell-v1";
+const CACHE_NAME = "lemusic-shell-v2";
 const SHELL_ASSETS = ["/", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {

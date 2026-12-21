@@ -224,7 +224,7 @@ function toggleOutputTarget() {
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-1.5 min-w-0">
             <span class="text-sm font-medium text-[var(--lm-text)] truncate">
-              {{ track?.title || "LeMusic · 发现 B 站好声音" }}
+              {{ track?.title || "LeMusic" }}
             </span>
             <span v-if="track" class="text-xs text-[var(--lm-text-muted)] truncate shrink-0">
               - {{ track.artist }}
@@ -255,7 +255,7 @@ function toggleOutputTarget() {
               v-if="track?.bvid && store.authState.status === 'logged_in'"
               @click="store.dispatch({ type: 'like_bili_video', payload: { bvid: track.bvid } })"
               class="hover:text-[var(--lm-accent)] transition-colors cursor-pointer"
-              title="为 B 站原视频点赞支持 UP 主"
+              title="点赞支持原作者"
             >
               <ThumbsUp class="w-3.5 h-3.5" />
             </button>
@@ -360,7 +360,7 @@ function toggleOutputTarget() {
                 ? 'border-amber-500 text-amber-500 bg-amber-500/10'
                 : 'border-[var(--lm-accent)] text-[var(--lm-accent)] bg-[var(--lm-accent-soft)]'
             "
-            title="切换音质（登录 B 站解锁 192K / 大会员解锁 Hi-Res 无损）"
+            title="切换音质"
           >
             {{ qualityLabel(snap.active_quality) }}
           </button>

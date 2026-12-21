@@ -41,7 +41,7 @@ export function qualityLabel(tier: QualityTier | null): string {
 export function methodLabel(method: AnalysisMethod | null): string {
   switch (method) {
     case "chapter":
-      return "B站章节";
+      return "章节时间轴";
     case "description":
       return "简介时间轴";
     case "comment":

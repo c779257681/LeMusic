@@ -74,7 +74,7 @@ function openMobileActions(track: Track) {
       v-if="tracks.length === 0"
       class="py-14 text-center text-sm text-[var(--lm-text-muted)] px-4"
     >
-      暂无曲目，试试在上方搜索歌曲、粘贴 B 站 BV 号或导入外部歌单
+      暂无曲目，试试在上方搜索歌曲或导入歌单
     </div>
 
     <div v-else class="divide-y divide-[var(--lm-border)]/50">
@@ -259,7 +259,7 @@ function openMobileActions(track: Track) {
                   v-if="track.bvid"
                   @click.stop="openBili(track)"
                   class="hover:text-[var(--lm-accent)] cursor-pointer"
-                  title="前往 B 站原视频支持 UP 主"
+                  title="打开原页面"
                 >
                   <ExternalLink class="w-3.5 h-3.5" />
                 </button>
@@ -321,7 +321,7 @@ function openMobileActions(track: Track) {
             >
               {{ reasons[track.id] }}
             </span>
-            <span v-else>{{ track.album || track.bvid || "B站音源" }}</span>
+            <span v-else>{{ track.album && track.album !== "B站音乐" ? track.album : "单曲" }}</span>
           </div>
 
           <div class="col-span-1 text-right text-xs font-mono text-[var(--lm-text-muted)] pr-1">

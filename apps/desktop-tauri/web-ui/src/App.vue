@@ -73,9 +73,6 @@ function toggleTheme() {
           <span class="text-base font-extrabold tracking-tight text-[var(--lm-text)] pointer-events-none">
             LeMusic
           </span>
-          <span class="text-[10px] px-1.5 py-0.5 rounded bg-[var(--lm-accent-soft)] text-[var(--lm-accent)] font-semibold pointer-events-none">
-            B站源
-          </span>
         </div>
 
         <nav class="flex-1 overflow-y-auto px-3 pb-4 space-y-5 text-[13px]">
@@ -204,7 +201,7 @@ function toggleTheme() {
 
           <div class="space-y-1">
             <div class="px-2.5 flex items-center justify-between text-[11px] font-medium text-[var(--lm-text-muted)] mb-1">
-              <span>B 站收藏夹</span>
+              <span>同步收藏夹</span>
               <button
                 @click="store.authState.status === 'logged_in' ? store.refreshBiliFavs() : (store.showQrModal = true)"
                 class="p-0.5 rounded hover:bg-[var(--lm-surface-hover)] text-[var(--lm-text-secondary)] cursor-pointer"
@@ -255,7 +252,7 @@ function toggleTheme() {
               <input
                 v-model="store.searchQuery"
                 @keyup.enter="store.runSearch()"
-                placeholder="搜索歌曲、歌手，或粘贴 B 站 BV 号 / 收藏夹链接..."
+                placeholder="搜索歌曲、歌手或粘贴链接..."
                 class="w-full bg-transparent text-xs text-[var(--lm-text)] placeholder:text-[var(--lm-text-muted)] outline-none"
               />
             </div>
@@ -265,7 +262,7 @@ function toggleTheme() {
             <button
               @click="store.authState.status === 'logged_in' ? (store.activeView = 'settings') : (store.showQrModal = true)"
               class="flex items-center gap-2 px-2.5 py-1 rounded-full hover:bg-[var(--lm-surface-hover)] transition-colors cursor-pointer"
-              title="管理哔哩哔哩账号（解锁 192K / Hi-Res 无损）"
+              title="账号设置"
             >
               <div class="w-6 h-6 rounded-full overflow-hidden bg-[var(--lm-accent-soft)] flex items-center justify-center text-[var(--lm-accent)]">
                 <img

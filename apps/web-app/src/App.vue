@@ -58,10 +58,13 @@ function onResize() {
   store.viewportWidth = window.innerWidth;
 }
 
-onMounted(() => {
-  store.init();
+onMounted(async () => {
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("resize", onResize);
+  await store.init();
+  if (!store.needsAccessLogin) {
+    await router.applyLocation();
+  }
   let lastDay = new Date().toDateString();
   dailyTimer = window.setInterval(() => {
     const day = new Date().toDateString();
@@ -94,7 +97,7 @@ function toggleOutputMode() {
 </script>
 
 <template>
-  <div class="h-dvh w-screen flex flex-col bg-[var(--lm-main-bg)] text-[var(--lm-text)] overflow-hidden">
+  <div class="h-screen supports-[height:100dvh]:h-dvh w-screen flex flex-col bg-[var(--lm-main-bg)] text-[var(--lm-text)] overflow-hidden">
     <!-- Top Workspace: Tablet/PC Sidebar + Main Column -->
     <div class="flex-1 flex min-h-0 overflow-hidden">
       <!-- Left Sidebar: hidden on Mobile (<768px), Icon Rail on Tablet (768~1023px), Full 216px on PC (>=1024px) -->
@@ -107,9 +110,6 @@ function toggleOutputMode() {
           </div>
           <span class="hidden lg:inline text-base font-extrabold tracking-tight text-[var(--lm-text)]">
             LeMusic
-          </span>
-          <span class="hidden lg:inline text-[10px] px-1.5 py-0.5 rounded bg-[var(--lm-accent-soft)] text-[var(--lm-accent)] font-semibold">
-            Web
           </span>
         </div>
 
@@ -250,7 +250,7 @@ function toggleOutputMode() {
 
           <div class="hidden lg:block space-y-1">
             <div class="px-2.5 flex items-center justify-between text-[11px] font-medium text-[var(--lm-text-muted)] mb-1">
-              <span>B 站收藏夹</span>
+              <span>同步收藏夹</span>
               <button
                 @click="store.authState.status === 'logged_in' ? store.refreshBiliFavs() : (store.showQrModal = true)"
                 class="p-0.5 rounded hover:bg-[var(--lm-surface-hover)] text-[var(--lm-text-secondary)] cursor-pointer"
@@ -320,7 +320,7 @@ function toggleOutputMode() {
               <input
                 v-model="store.searchQuery"
                 @keyup.enter="store.runSearch()"
-                placeholder="搜索歌曲、歌手，或粘贴 B 站 BV 号 / 收藏夹链接..."
+                placeholder="搜索歌曲、歌手或粘贴链接..."
                 class="w-full bg-transparent text-xs text-[var(--lm-text)] placeholder:text-[var(--lm-text-muted)] outline-none"
               />
             </div>
@@ -347,7 +347,7 @@ function toggleOutputMode() {
             <button
               @click="store.authState.status === 'logged_in' ? (store.activeView = 'settings') : (store.showQrModal = true)"
               class="flex items-center gap-1.5 px-2 py-1 rounded-full hover:bg-[var(--lm-surface-hover)] transition-colors cursor-pointer"
-              title="管理哔哩哔哩账号"
+              title="账号设置"
             >
               <div class="w-6 h-6 rounded-full overflow-hidden bg-[var(--lm-accent-soft)] flex items-center justify-center text-[var(--lm-accent)]">
                 <img

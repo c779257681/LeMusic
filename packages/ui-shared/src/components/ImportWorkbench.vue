@@ -114,11 +114,11 @@ function previewCandidate(c: BiliSearchCandidate) {
     <div>
       <h2 class="text-lg md:text-xl font-bold text-[var(--lm-text)] flex items-center gap-2">
         <ArrowLeftRight class="w-5 h-5 text-[var(--lm-accent)] shrink-0" />
-        跨平台歌单导入与 B 站智能匹配工作台
+        跨平台歌单导入工作台
       </h2>
       <p class="text-xs text-[var(--lm-text-secondary)] mt-1">
         支持粘贴 <strong>网易云 / QQ 音乐 / Spotify 公开歌单链接</strong>，或直接粘贴
-        <strong>文字歌单（每行“歌名 - 歌手”）/ M3U8 / CSV / JSON</strong>，100 分制算法自动匹配 B 站原版音源。
+        <strong>文字歌单（每行“歌名 - 歌手”）/ M3U8 / CSV / JSON</strong>，100 分制算法自动匹配高音质原版音源。
       </p>
     </div>
 
@@ -148,7 +148,7 @@ function previewCandidate(c: BiliSearchCandidate) {
 
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="text-[11px] text-[var(--lm-text-muted)]">
-          内置防风控限速队列与断点续传，扫码登录 B 站账号可进一步提升匹配稳定性
+          内置防风控限速队列与断点续传，登录账号可进一步提升匹配稳定性
         </span>
         <button
           @click="submitImport"

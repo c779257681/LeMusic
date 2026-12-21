@@ -126,7 +126,7 @@ async function toggleLanServer() {
                 {{ store.authState.user.vip_label || "大会员 · Hi-Res" }}
               </span>
             </template>
-            <template v-else>未登录哔哩哔哩账号（游客模式）</template>
+            <template v-else>未登录账号（游客模式）</template>
           </div>
           <div class="text-xs text-[var(--lm-text-secondary)] mt-0.5">
             {{

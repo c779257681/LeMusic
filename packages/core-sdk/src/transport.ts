@@ -79,6 +79,7 @@ export interface CoreTransport {
   ): Promise<PreparedAudioTrack>;
   reportPlaybackEvent(report: PlaybackReport): Promise<void>;
   resolveCoverUrl(rawUrl: string): string;
+  resolveProxyCoverUrl?(rawUrl: string): string;
   getHealth?(): Promise<ServerHealth>;
   loginSession?(password: string): Promise<void>;
   logoutSession?(): Promise<void>;
