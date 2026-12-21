@@ -11,6 +11,7 @@ members = [
     "crates/lemusic-core",
     "platforms/lemusic-platform-win",
     "apps/headless-cli",
+    "apps/web-server",
     "apps/desktop-tauri/src-tauri",
 ]
 

@@ -1,0 +1,131 @@
+{
+  "policyVersion": "rec-v2-draft.1",
+  "description": "归一化特征下的纯打分示例，不运行候选过滤和配额重排。100 分等于 10000 个基点。",
+  "alpha": 1,
+  "penalties": [],
+  "samples": [
+    {
+      "id": "A · 熟悉歌手的抒情歌",
+      "features": {
+        "long": 0.9,
+        "week": 0.75,
+        "session": 0.2,
+        "anchor": 0.25,
+        "artist": 0.95,
+        "version": 0.9,
+        "quality": 0.95,
+        "fresh": 0.1,
+        "popularity": 0.8
+      },
+      "dailyBp": 8440,
+      "fmBp": 5275
+    },
+    {
+      "id": "B · 新歌手的舞曲",
+      "features": {
+        "long": 0.45,
+        "week": 0.7,
+        "session": 0.95,
+        "anchor": 0.9,
+        "artist": 0.35,
+        "version": 0.8,
+        "quality": 0.9,
+        "fresh": 0.6,
+        "popularity": 0.55
+      },
+      "dailyBp": 5585,
+      "fmBp": 7720
+    },
+    {
+      "id": "C · 相邻风格新投稿",
+      "features": {
+        "long": 0.65,
+        "week": 0.65,
+        "session": 0.6,
+        "anchor": 0.55,
+        "artist": 0.5,
+        "version": 0.7,
+        "quality": 0.85,
+        "fresh": 0.95,
+        "popularity": 0.5
+      },
+      "dailyBp": 6485,
+      "fmBp": 6115
+    }
+  ],
+  "expectedOrder": {
+    "daily": [
+      "A",
+      "C",
+      "B"
+    ],
+    "fm": [
+      "B",
+      "C",
+      "A"
+    ]
+  },
+  "behavior": [
+    {
+      "events": [
+        "searchBonus",
+        "complete",
+        "complete"
+      ],
+      "dailyPositive": 5
+    },
+    {
+      "liked": true,
+      "manualListCount": 2,
+      "explicitPositive": 12
+    },
+    {
+      "liked": false,
+      "manualListCount": 2,
+      "explicitPositive": 4
+    }
+  ],
+  "sync": {
+    "deviceARevisions": [
+      {
+        "revision": 1,
+        "value": 3
+      },
+      {
+        "revision": 1,
+        "value": 3
+      },
+      {
+        "revision": 2,
+        "value": 5
+      }
+    ],
+    "deviceBRevisions": [
+      {
+        "revision": 1,
+        "value": 2
+      }
+    ],
+    "expectedMerged": 7
+  },
+  "dailyRefresh": [
+    {
+      "eligibleUnique": 60,
+      "previousCount": 30,
+      "maxPerArtistInPool": 3,
+      "expectedNew": 30
+    },
+    {
+      "eligibleUnique": 34,
+      "previousCount": 30,
+      "maxPerArtistInPool": 1,
+      "expectedNew": 4
+    },
+    {
+      "eligibleUnique": 30,
+      "previousCount": 30,
+      "maxPerArtistInPool": 1,
+      "expectedNew": 0
+    }
+  ]
+}

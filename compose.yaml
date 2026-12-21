@@ -1,0 +1,16 @@
+services:
+  lemusic:
+    build: .
+    image: lemusic-web:local
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${LEMUSIC_BIND:-127.0.0.1}:${LEMUSIC_PORT:-8080}:8080"
+    volumes:
+      - music-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  music-data:

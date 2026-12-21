@@ -1,0 +1,10 @@
+[package]
+name = "lemusic-web-provider"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lemusic-domain.workspace = true
+lemusic-provider.workspace = true
+tokio.workspace = true
+serde_json.workspace = true

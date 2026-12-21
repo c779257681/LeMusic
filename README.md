@@ -1,5 +1,9 @@
 # LeMusic
 
+**Web 播放器**　手机和电脑可共用同一个自建服务。运行 `docker compose up -d --build`，详见[部署说明](docs/Web-Deployment.md)与[项目书](docs/LeMusic-Web.md)。
+
+## Windows 桌面版
+
 Windows 首发、**单一纯 `.exe` 可执行文件**、100% 纯客户端（零自有服务端）、界面风格参考 **QQ 音乐桌面版** 的哔哩哔哩音源智能音乐播放器。
 
 ## 核心特性

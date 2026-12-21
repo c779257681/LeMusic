@@ -11,3 +11,7 @@
 LeMusic_Data/
 .DS_Store
 Thumbs.db
+
+/apps/web-ui/dist/
+/apps/web-ui/node_modules/
+/apps/web-server/data/

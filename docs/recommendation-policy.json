@@ -1,0 +1,158 @@
+{
+  "schemaVersion": 1,
+  "policyVersion": "rec-v2-draft.1",
+  "status": "design-only",
+  "source": {
+    "allowlistOnly": true,
+    "labels": [
+      {
+        "name": "索尼音乐中国",
+        "mid": 486906719,
+        "verification": "configured"
+      },
+      {
+        "name": "杰威尔音乐",
+        "mid": 1745584728,
+        "verification": "configured"
+      },
+      {
+        "name": "相信音乐",
+        "mid": 1736485735,
+        "verification": "configured"
+      },
+      {
+        "name": "环球音乐中国",
+        "mid": null,
+        "verification": "pending"
+      },
+      {
+        "name": "华纳音乐国际",
+        "mid": null,
+        "verification": "pending"
+      },
+      {
+        "name": "华研国际音乐",
+        "mid": null,
+        "verification": "pending"
+      },
+      {
+        "name": "滚石唱片",
+        "mid": null,
+        "verification": "pending"
+      }
+    ],
+    "minSec": 75,
+    "maxSec": 660,
+    "rateLimitPauseMin": 30
+  },
+  "profile": {
+    "longHalfLifeDays": 30,
+    "longHorizonDays": 120,
+    "shortHalfLifeDays": 3,
+    "shortHorizonDays": 7,
+    "sessionMaxTracks": 8,
+    "sessionIdleMinutes": 30,
+    "sessionDecay": 0.78,
+    "eventPoints": {
+      "liked": 8,
+      "manualPlaylist": 4,
+      "imported": 1,
+      "more": 10,
+      "less": -8,
+      "complete": 3,
+      "partial": 1,
+      "searchBonus": 2,
+      "replayBonus": 2,
+      "skipEarly": -2,
+      "skipMid": -1
+    },
+    "positiveCapPerTrackDeviceDay": 5,
+    "negativeCapPerTrackDeviceDay": -3,
+    "explicitTrackClamp": [
+      -10,
+      12
+    ],
+    "learningThresholds": [
+      5,
+      30
+    ]
+  },
+  "common": {
+    "tagWeights": {
+      "genre": 30,
+      "language": 15,
+      "mood": 15,
+      "scene": 10,
+      "voice": 10,
+      "instrument": 8,
+      "era": 5,
+      "tempo": 4,
+      "theme": 3
+    },
+    "penalties": {
+      "lessArtist": 30,
+      "avoidVersion": 12,
+      "dailySeen7d": 20,
+      "dailyPlayed24h": 25
+    },
+    "scoreResolution": 10000
+  },
+  "daily": {
+    "count": 30,
+    "maxPerArtist": 3,
+    "quota": {
+      "taste": 12,
+      "artist": 6,
+      "adjacent": 5,
+      "newUpload": 3,
+      "rediscover": 2,
+      "explore": 2
+    },
+    "weights": {
+      "long": 32,
+      "week": 18,
+      "artist": 22,
+      "version": 8,
+      "quality": 10,
+      "fresh": 5,
+      "popularity": 5
+    },
+    "newUploadDays": 30,
+    "seenDays": 7
+  },
+  "fm": {
+    "initial": 5,
+    "refillAt": 2,
+    "refillTo": 5,
+    "excludeLastWorks": 20,
+    "avoidLastArtists": 2,
+    "maxArtistInTen": 2,
+    "explorePerTen": 2,
+    "weights": {
+      "session": 30,
+      "anchor": 23,
+      "long": 14,
+      "week": 12,
+      "artist": 8,
+      "version": 5,
+      "quality": 6,
+      "popularity": 2
+    },
+    "resetAnchorAfterSkips": 2,
+    "changeLaneAfterSkips": 3
+  },
+  "coldWeights": {
+    "quality": 45,
+    "popularity": 25,
+    "fresh": 15,
+    "version": 15
+  },
+  "sync": {
+    "aggregateRetentionDays": 120,
+    "dailySnapshotRetentionDays": 7,
+    "identity": "verified_lemusic_user",
+    "shareSession": false,
+    "shareAudio": false,
+    "shareRawEvents": false
+  }
+}
