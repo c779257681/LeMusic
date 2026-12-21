@@ -165,8 +165,18 @@ jobs:
 
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          if printf '%s' "$DEPLOY_SSH_KEY" | grep -q "BEGIN "; then
+            printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          else
+            # Also accept single-line base64-encoded private key (avoids web-terminal line-wrap corruption)
+            printf '%s' "$DEPLOY_SSH_KEY" | tr -d '[:space:]' | base64 -d | tr -d '\r' > ~/.ssh/deploy_key
+            printf '\n' >> ~/.ssh/deploy_key
+          fi
           chmod 600 ~/.ssh/deploy_key
+          if ! ssh-keygen -y -f ~/.ssh/deploy_key >/dev/null 2>&1; then
+            echo "::error::DEPLOY_SSH_KEY 格式无效（常见原因：复制时被网页终端折行/截断，或误填了 .pub 公钥）。请在 VPS 执行 base64 -w 0 ~/.ssh/lemusic_deploy 后将单行结果填入 DEPLOY_SSH_KEY。"
+            exit 1
+          fi
 
           SSH_OPTS=(-i ~/.ssh/deploy_key -p "$SSH_PORT" -o BatchMode=yes -o ConnectTimeout=15)
           SCP_OPTS=(-i ~/.ssh/deploy_key -P "$SSH_PORT" -o BatchMode=yes -o ConnectTimeout=15)
