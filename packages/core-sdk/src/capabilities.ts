@@ -9,6 +9,7 @@ export interface ShellCapabilities {
   readonly hasDocumentPipLyric: boolean;
   readonly hasLocalWasapiDevices: boolean;
   readonly supportsLanServerHost: boolean;
+  readonly supportsCloudSync?: boolean;
   supportsRemoteDesktopMode: boolean;
   readonly supportsInstallPwa: boolean;
 }

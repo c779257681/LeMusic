@@ -163,6 +163,9 @@ pub enum CoreEvent {
     AuthStateChanged {
         auth: AuthState,
     },
+    SettingsChanged {
+        settings: AppSettings,
+    },
     LibraryChanged,
     Toast {
         level: String, // "info" | "success" | "warning" | "error"

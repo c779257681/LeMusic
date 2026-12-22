@@ -8,6 +8,7 @@ export { default as ImportWorkbench } from "./components/ImportWorkbench.vue";
 export { default as RecommendationFeedback } from "./components/RecommendationFeedback.vue";
 export { default as SettingsView } from "./components/SettingsView.vue";
 export { default as AccessLoginModal } from "./components/AccessLoginModal.vue";
+export { default as CloudAccountModal } from "./components/CloudAccountModal.vue";
 export { default as MainContentViews } from "./components/MainContentViews.vue";
 export { default as SearchBarDropdown } from "./components/SearchBarDropdown.vue";
 export { default as SearchView } from "./components/SearchView.vue";

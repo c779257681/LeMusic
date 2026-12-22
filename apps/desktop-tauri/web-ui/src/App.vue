@@ -19,6 +19,7 @@ import {
   ListMusic,
   FolderHeart,
   User,
+  Cloud,
 } from "lucide-vue-next";
 import { getShell, useAppStore } from "@lemusic/app-state";
 import {
@@ -27,6 +28,7 @@ import {
   QueueAndAiDrawer,
   ImmersivePlayer,
   QrLoginModal,
+  CloudAccountModal,
   SearchBarDropdown,
   SourcePickerModal,
 } from "@lemusic/ui-shared";
@@ -253,21 +255,49 @@ function toggleTheme() {
 
           <div class="flex items-center gap-2.5 shrink-0">
             <button
-              @click="store.authState.status === 'logged_in' ? (store.activeView = 'settings') : (store.showQrModal = true)"
-              class="flex items-center gap-2 px-2.5 py-1 rounded-full hover:bg-[var(--lm-surface-hover)] transition-colors cursor-pointer"
-              title="账号设置"
+              v-if="!store.cloudStatus?.connected"
+              @click="store.showCloudModal = true"
+              class="flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--lm-border)] hover:border-[var(--lm-accent)] hover:text-[var(--lm-accent)] text-xs text-[var(--lm-text-secondary)] transition-colors cursor-pointer"
+              title="连接云端服务器，与手机/浏览器共用账户与设置"
             >
-              <div class="w-6 h-6 rounded-full overflow-hidden bg-[var(--lm-accent-soft)] flex items-center justify-center text-[var(--lm-accent)]">
+              <Cloud class="w-3.5 h-3.5" />
+              <span>云端同步</span>
+            </button>
+
+            <button
+              @click="
+                store.currentUser || store.authState.status === 'logged_in'
+                  ? (store.activeView = 'settings')
+                  : (store.showQrModal = true)
+              "
+              class="flex items-center gap-2 px-2.5 py-1 rounded-full hover:bg-[var(--lm-surface-hover)] transition-colors cursor-pointer"
+              title="账号与音源设置"
+            >
+              <div class="relative w-6 h-6 rounded-full overflow-hidden bg-[var(--lm-accent-soft)] flex items-center justify-center text-[var(--lm-accent)] text-xs font-bold">
                 <img
                   v-if="store.authState.status === 'logged_in' && store.authState.user.face"
                   :src="store.authState.user.face"
                   class="w-full h-full object-cover"
                   referrerpolicy="no-referrer"
                 />
+                <span v-else-if="store.currentUser">
+                  {{ store.currentUser.display_name.slice(0, 1).toUpperCase() }}
+                </span>
                 <User v-else class="w-3.5 h-3.5" />
               </div>
-              <span class="text-xs font-medium text-[var(--lm-text)] max-w-[110px] truncate">
-                {{ store.authState.status === "logged_in" ? store.authState.user.uname : "扫码登录" }}
+              <span class="text-xs font-medium text-[var(--lm-text)] max-w-[120px] truncate flex items-center gap-1">
+                <span
+                  v-if="store.cloudStatus?.connected"
+                  class="inline-block w-1.5 h-1.5 rounded-full bg-[var(--lm-accent)] shrink-0"
+                  title="已连接云端账户"
+                ></span>
+                {{
+                  store.currentUser
+                    ? store.currentUser.display_name
+                    : store.authState.status === "logged_in"
+                      ? store.authState.user.uname
+                      : "扫码登录"
+                }}
               </span>
               <span
                 v-if="store.authState.status === 'logged_in' && store.authState.user.vip_status === 1"
@@ -332,5 +362,6 @@ function toggleTheme() {
     <ImmersivePlayer />
     <SourcePickerModal />
     <QrLoginModal />
+    <CloudAccountModal />
   </div>
 </template>

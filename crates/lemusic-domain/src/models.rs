@@ -618,3 +618,12 @@ pub struct LanServerStatus {
     pub urls: Vec<String>,
     pub auth_required: bool,
 }
+
+/// Desktop client connection status to a shared LeMusic Web Server account
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudConnectionStatus {
+    pub connected: bool,
+    pub server_url: Option<String>,
+    pub user: Option<UserProfile>,
+    pub health: Option<ServerHealth>,
+}

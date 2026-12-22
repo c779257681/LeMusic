@@ -447,6 +447,13 @@ export interface LanServerStatus {
   auth_required: boolean;
 }
 
+export interface CloudConnectionStatus {
+  connected: boolean;
+  server_url: string | null;
+  user: UserProfile | null;
+  health: ServerHealth | null;
+}
+
 export type AppCommand =
   | { type: "play_track"; payload: { track: Track; replace_queue: Track[] | null } }
   | { type: "play_queue_index"; payload: { index: number } }
@@ -522,5 +529,6 @@ export type CoreEvent =
   | { event: "recognition_completed"; data: { track_id: string; result: RecognitionResult } }
   | { event: "import_job_updated"; data: { job: ImportJob } }
   | { event: "auth_state_changed"; data: { auth: AuthState } }
+  | { event: "settings_changed"; data: { settings: AppSettings } }
   | { event: "library_changed" }
   | { event: "toast"; data: { level: string; message: string } };

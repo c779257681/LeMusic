@@ -18,9 +18,9 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use lemusic_core::LeMusicCore;
 use lemusic_domain::{
-    AppCommand, DomainError, PinSourceRequest, PlaybackReport, QualityTier, ResolveSourceRequest,
-    SearchMode, SearchRequest, SearchScope, SearchSort, SearchVersionFilter, ServerHealth, Track,
-    UserProfile, UserRole,
+    AppCommand, BiliCredentials, DomainError, PinSourceRequest, PlaybackReport, QualityTier,
+    ResolveSourceRequest, SearchMode, SearchRequest, SearchScope, SearchSort, SearchVersionFilter,
+    ServerHealth, Track, UserProfile, UserRole,
 };
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
@@ -327,6 +327,11 @@ fn default_invite_max_uses() -> u32 {
 }
 
 #[derive(Deserialize)]
+struct SyncCredentialsReq {
+    credentials: Option<BiliCredentials>,
+}
+
+#[derive(Deserialize)]
 struct QrPollReq {
     qrcode_key: String,
 }
@@ -539,7 +544,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
         return with_session_cookie(
             json_response(
                 StatusCode::OK,
-                &json!({ "authenticated": true, "user": rec.profile }),
+                &json!({ "authenticated": true, "user": rec.profile, "token": token }),
             ),
             state.auth.make_set_cookie(&token),
         );
@@ -567,7 +572,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
         return with_session_cookie(
             json_response(
                 StatusCode::OK,
-                &json!({ "authenticated": true, "user": rec.profile }),
+                &json!({ "authenticated": true, "user": rec.profile, "token": token }),
             ),
             state.auth.make_set_cookie(&token),
         );
@@ -604,7 +609,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
         return with_session_cookie(
             json_response(
                 StatusCode::OK,
-                &json!({ "authenticated": true, "user": rec.profile }),
+                &json!({ "authenticated": true, "user": rec.profile, "token": token }),
             ),
             state.auth.make_set_cookie(&token),
         );
@@ -668,7 +673,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                     Ok(next_tv) => {
                         let token = state.auth.issue_account_token(&user.id, next_tv);
                         with_session_cookie(
-                            json_response(StatusCode::OK, &json!({ "ok": true })),
+                            json_response(StatusCode::OK, &json!({ "ok": true, "token": token })),
                             state.auth.make_set_cookie(&token),
                         )
                     }
@@ -705,6 +710,20 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
             Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
             Err(e) => domain_err_response(e),
         },
+        (Method::GET, "/auth/credentials/sync") => match core.export_bili_credentials().await {
+            Ok(credentials) => json_response(StatusCode::OK, &json!({ "credentials": credentials })),
+            Err(e) => domain_err_response(e),
+        },
+        (Method::POST, "/auth/credentials/sync") => {
+            let body: SyncCredentialsReq = match read_json_body(req, 16 * 1024).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match core.import_bili_credentials(body.credentials).await {
+                Ok(auth) => json_response(StatusCode::OK, &json!({ "auth": auth })),
+                Err(e) => domain_err_response(e),
+            }
+        }
 
         // ---- Discovery & Recommendations ----
         (Method::GET, "/search") => {
@@ -1776,6 +1795,31 @@ mod tests {
             .to_string();
         let reg_body: Value = reg_res.json().await.unwrap();
         let member_id = reg_body["user"]["id"].as_str().unwrap().to_string();
+        let member_bearer = reg_body["token"].as_str().unwrap().to_string();
+        assert!(member_bearer.starts_with("u1:"));
+
+        // Desktop-style Bearer token auth works on /api/v1/accounts/me & credential sync
+        let me_bearer: UserProfile = client
+            .get(format!("{base}/api/v1/accounts/me"))
+            .header("authorization", format!("Bearer {member_bearer}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_bearer.id, member_id);
+
+        let sync_empty: Value = client
+            .get(format!("{base}/api/v1/auth/credentials/sync"))
+            .header("authorization", format!("Bearer {member_bearer}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(sync_empty["credentials"].is_null());
 
         // 4. Per-user isolation: Member does NOT see Admin's legacy playlist, and creates own playlist
         let member_playlists_before: Vec<lemusic_domain::Playlist> = client

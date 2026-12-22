@@ -20,6 +20,8 @@ lemusic-core.workspace = true
 lemusic-http.workspace = true
 lemusic-platform-win.workspace = true
 parking_lot.workspace = true
+reqwest.workspace = true
+url.workspace = true
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde.workspace = true
 serde_json.workspace = true

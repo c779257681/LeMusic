@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 use chrono::{Local, Timelike, Utc};
 use lemusic_audio::{decode_audio_bytes, AudioEngine, DecodedAudio};
 use lemusic_domain::{
-    AnalysisStatus, AppCommand, AppSettings, AudioDeviceInfo, AuthState, BiliFavFolder,
-    BiliSearchCandidate, CacheStats, CoreEvent, DomainError, DomainResult, EventSink, ImportJob,
-    ImportJobItem, ImportMatchStatus, ImportPreference, MediaKeyAction, PlatformAdapters,
-    PlayEvent, PlayEventType, PlaybackReport, PlaybackStatus, PlayerSnapshot, Playlist,
-    PlaylistDetail, PreparedAudioTrack, QrLoginPollResult, QrLoginSession, QualityPreference,
-    QualityTier, RecommendationFeedbackEntry, RecommendationItem, RepeatMode, ResolveSourceRequest,
-    SearchMode, SearchRequest, SearchScope, SearchSort, TasteProfileSummary, Track,
+    AnalysisStatus, AppCommand, AppSettings, AudioDeviceInfo, AuthState, BiliCredentials,
+    BiliFavFolder, BiliSearchCandidate, CacheStats, CoreEvent, DomainError, DomainResult,
+    EventSink, ImportJob, ImportJobItem, ImportMatchStatus, ImportPreference, MediaKeyAction,
+    PlatformAdapters, PlayEvent, PlayEventType, PlaybackReport, PlaybackStatus, PlayerSnapshot,
+    Playlist, PlaylistDetail, PreparedAudioTrack, QrLoginPollResult, QrLoginSession,
+    QualityPreference, QualityTier, RecommendationFeedbackEntry, RecommendationItem, RepeatMode,
+    ResolveSourceRequest, SearchMode, SearchRequest, SearchScope, SearchSort, TasteProfileSummary,
+    Track,
 };
 use lemusic_importer::{match_track_on_bilibili, parse_external_input};
 use lemusic_provider::BiliProvider;
@@ -113,6 +114,7 @@ pub struct LeMusicCore {
     playback: Mutex<CorePlaybackState>,
     event_tx: broadcast::Sender<CoreEvent>,
     extra_sinks: Mutex<Vec<Arc<dyn EventSink>>>,
+    play_event_hook: Mutex<Option<Arc<dyn Fn(PlaybackReport) + Send + Sync>>>,
     import_pause_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
     search_caches: SearchCaches,
 }
@@ -145,6 +147,7 @@ impl LeMusicCore {
             playback: Mutex::new(CorePlaybackState::default()),
             event_tx,
             extra_sinks: Mutex::new(Vec::new()),
+            play_event_hook: Mutex::new(None),
             import_pause_flags: Mutex::new(HashMap::new()),
             search_caches: SearchCaches::default(),
         });
@@ -801,8 +804,9 @@ impl LeMusicCore {
                 self.audio
                     .set_output_config(settings.output_mode, settings.output_device.clone());
                 self.storage.save_settings(&settings)?;
-                *self.settings.write() = settings;
+                *self.settings.write() = settings.clone();
                 self.toast("success", "设置已保存");
+                self.emit(CoreEvent::SettingsChanged { settings });
                 self.emit_snapshot();
             }
             AppCommand::ClearAudioCache => {
@@ -853,6 +857,92 @@ impl LeMusicCore {
 
     pub fn get_auth_state(&self) -> AuthState {
         self.auth_state.read().clone()
+    }
+
+    pub fn set_play_event_hook(&self, hook: Option<Arc<dyn Fn(PlaybackReport) + Send + Sync>>) {
+        *self.play_event_hook.lock() = hook;
+    }
+
+    pub async fn save_secret_value(&self, key: &str, value: &str) -> DomainResult<()> {
+        self.adapters.secret_store.save_secret(key, value).await
+    }
+
+    pub async fn load_secret_value(&self, key: &str) -> DomainResult<Option<String>> {
+        self.adapters.secret_store.load_secret(key).await
+    }
+
+    pub async fn export_bili_credentials(&self) -> DomainResult<Option<BiliCredentials>> {
+        self.adapters.secret_store.load_bili_credentials().await
+    }
+
+    pub async fn import_bili_credentials(
+        &self,
+        creds: Option<BiliCredentials>,
+    ) -> DomainResult<AuthState> {
+        match creds {
+            Some(c) => {
+                self.adapters.secret_store.save_bili_credentials(&c).await?;
+                self.provider.set_credentials(Some(c));
+                match self.provider.fetch_current_user().await {
+                    Ok(Some(user)) => {
+                        let auth = AuthState::LoggedIn { user };
+                        *self.auth_state.write() = auth.clone();
+                        self.emit(CoreEvent::AuthStateChanged { auth: auth.clone() });
+                        Ok(auth)
+                    }
+                    Ok(None) => {
+                        let _ = self.adapters.secret_store.clear_bili_credentials().await;
+                        self.provider.set_credentials(None);
+                        *self.auth_state.write() = AuthState::LoggedOut;
+                        self.emit(CoreEvent::AuthStateChanged {
+                            auth: AuthState::LoggedOut,
+                        });
+                        Ok(AuthState::LoggedOut)
+                    }
+                    Err(e) => {
+                        tracing::warn!("同步音源凭据后拉取用户信息失败: {e}");
+                        Ok(self.auth_state.read().clone())
+                    }
+                }
+            }
+            None => {
+                self.adapters.secret_store.clear_bili_credentials().await?;
+                self.provider.set_credentials(None);
+                *self.auth_state.write() = AuthState::LoggedOut;
+                self.emit(CoreEvent::AuthStateChanged {
+                    auth: AuthState::LoggedOut,
+                });
+                Ok(AuthState::LoggedOut)
+            }
+        }
+    }
+
+    /// Merge shared account settings from cloud onto local audio engine & DB while preserving
+    /// device-specific desktop WASAPI output settings and local disk cache limit.
+    pub fn apply_synced_settings_local(&self, cloud: &AppSettings) -> DomainResult<AppSettings> {
+        let current = self.settings.read().clone();
+        let merged = AppSettings {
+            quality_preference: cloud.quality_preference,
+            loudness_norm_enabled: cloud.loudness_norm_enabled,
+            auto_trim_enabled: cloud.auto_trim_enabled,
+            auto_recognize_on_play: cloud.auto_recognize_on_play,
+            crossfade_ms: cloud.crossfade_ms,
+            max_cache_mb: current.max_cache_mb,
+            output_mode: current.output_mode,
+            output_device: current.output_device,
+            theme_mode: cloud.theme_mode.clone(),
+            accent_color: cloud.accent_color.clone(),
+            eq: cloud.eq.clone(),
+            byok_audd_token: cloud.byok_audd_token.clone(),
+            use_catalog_search: cloud.use_catalog_search,
+        };
+        self.audio.set_loudness_norm(merged.loudness_norm_enabled);
+        self.audio.set_crossfade_ms(merged.crossfade_ms);
+        self.audio.set_eq(merged.eq.clone());
+        self.storage.save_settings(&merged)?;
+        *self.settings.write() = merged.clone();
+        self.emit_snapshot();
+        Ok(merged)
     }
 
     pub async fn start_qr_login(&self) -> DomainResult<QrLoginSession> {
@@ -1615,6 +1705,14 @@ impl LeMusicCore {
             event_type,
         };
         let _ = self.storage.record_play_event(&ev);
+        if let Some(hook) = self.play_event_hook.lock().clone() {
+            hook(PlaybackReport {
+                track: track.clone(),
+                listen_ms,
+                completion_rate: rate,
+                event_type,
+            });
+        }
     }
 
     fn emit_snapshot(&self) {

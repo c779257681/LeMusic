@@ -9,6 +9,7 @@ import {
   type AuthState,
   type BiliFavFolder,
   type CacheStats,
+  type CloudConnectionStatus,
   type ImportJob,
   type ImportJobItem,
   type LanServerStatus,
@@ -129,16 +130,20 @@ export const useAppStore = defineStore("app", () => {
   const showDrawer = ref(false);
   const drawerTab = ref<"queue" | "ai">("queue");
   const showQrModal = ref(false);
+  const showCloudModal = ref(false);
   const showNewPlaylistModal = ref(false);
   const desktopLyricVisible = ref(false);
   const pipLyricActive = ref(false);
   const actionSheetTrack = ref<{ track: Track; playlistId?: string; showDislike?: boolean } | null>(null);
 
-  // Web Auth & Multi-mode Playback
+  // Web Auth, Cloud Account Sync & Multi-mode Playback
   const serverHealth = ref<ServerHealth | null>(null);
+  const cloudStatus = ref<CloudConnectionStatus | null>(null);
   const currentUser = ref<UserProfile | null>(null);
   const needsAccessLogin = ref(false);
-  const isMultiUserMode = computed(() => serverHealth.value?.auth_mode === "accounts");
+  const isMultiUserMode = computed(
+    () => serverHealth.value?.auth_mode === "accounts" || Boolean(cloudStatus.value?.connected)
+  );
   const isServerAdmin = computed(() => currentUser.value?.role === "admin");
   const playerMode = ref<PlayerMode>("native");
   const lanServerStatus = ref<LanServerStatus | null>(null);
@@ -267,7 +272,19 @@ export const useAppStore = defineStore("app", () => {
 
   function handleError(err: unknown) {
     if (err instanceof AuthRequiredError) {
-      needsAccessLogin.value = true;
+      if (getTransport().kind === "tauri") {
+        cloudStatus.value = {
+          connected: false,
+          server_url: cloudStatus.value?.server_url ?? null,
+          user: null,
+          health: null,
+        };
+        currentUser.value = null;
+        showCloudModal.value = true;
+        pushToast("warning", err.message || "云端会话已过期，请重新登录");
+      } else {
+        needsAccessLogin.value = true;
+      }
       return;
     }
     pushToast("error", err instanceof Error ? err.message : String(err));
@@ -953,6 +970,10 @@ export const useAppStore = defineStore("app", () => {
 
   async function logoutAccount() {
     const transport = getTransport();
+    if (transport.kind === "tauri" && transport.disconnectCloud) {
+      await disconnectCloud();
+      return;
+    }
     try {
       await transport.logoutSession?.();
     } catch {
@@ -988,6 +1009,82 @@ export const useAppStore = defineStore("app", () => {
     }
     needsAccessLogin.value = true;
     pushToast("info", "已退出当前账号");
+  }
+
+  async function probeCloudServer(serverUrl: string) {
+    const transport = getTransport();
+    if (!transport.probeCloudServer) {
+      throw new Error("当前端不支持云端服务器连接");
+    }
+    return transport.probeCloudServer(serverUrl);
+  }
+
+  async function connectCloudLogin(serverUrl: string, username: string, password: string) {
+    const transport = getTransport();
+    if (!transport.connectCloudLogin) return;
+    const status = await transport.connectCloudLogin(serverUrl, username, password);
+    cloudStatus.value = status;
+    currentUser.value = status.user;
+    serverHealth.value = status.health;
+    showCloudModal.value = false;
+    pushToast("success", `已连接云端账号 ${status.user?.display_name ?? username}，设置与歌单已同步`);
+    await init();
+  }
+
+  async function connectCloudSetup(req: {
+    serverUrl: string;
+    username: string;
+    display_name?: string;
+    password: string;
+    setup_password?: string;
+  }) {
+    const transport = getTransport();
+    if (!transport.connectCloudSetup) return;
+    const status = await transport.connectCloudSetup(req);
+    cloudStatus.value = status;
+    currentUser.value = status.user;
+    serverHealth.value = status.health;
+    showCloudModal.value = false;
+    pushToast("success", `管理员账号 ${status.user?.display_name ?? req.username} 初始化并连接成功`);
+    await init();
+  }
+
+  async function connectCloudRegister(req: {
+    serverUrl: string;
+    username: string;
+    display_name?: string;
+    password: string;
+    invite_code?: string;
+  }) {
+    const transport = getTransport();
+    if (!transport.connectCloudRegister) return;
+    const status = await transport.connectCloudRegister(req);
+    cloudStatus.value = status;
+    currentUser.value = status.user;
+    serverHealth.value = status.health;
+    showCloudModal.value = false;
+    pushToast("success", `账号 ${status.user?.display_name ?? req.username} 注册并连接成功`);
+    await init();
+  }
+
+  async function disconnectCloud() {
+    const transport = getTransport();
+    if (!transport.disconnectCloud) return;
+    const status = await transport.disconnectCloud();
+    cloudStatus.value = status;
+    currentUser.value = null;
+    serverHealth.value = null;
+    pushToast("info", "已断开云端连接，切换回桌面端本地模式");
+    await init();
+  }
+
+  async function syncCloudNow() {
+    const transport = getTransport();
+    if (!transport.syncCloudNow) return;
+    await transport.syncCloudNow();
+    authState.value = await transport.getAuthState();
+    await Promise.all([refreshSettingsAndCache(), refreshLibrary(), refreshBiliFavs()]);
+    pushToast("success", "已与云端同步最新设置、歌单与音源状态");
   }
 
   async function resubscribeEvents() {
@@ -1040,6 +1137,13 @@ export const useAppStore = defineStore("app", () => {
             authState.value = ev.data.auth;
             refreshBiliFavs();
             break;
+          case "settings_changed":
+            settings.value = ev.data.settings;
+            applyTheme(ev.data.settings.theme_mode === "dark");
+            if (playerMode.value === "web") {
+              ensureWebEngine().applySettings(ev.data.settings);
+            }
+            break;
           case "library_changed":
             refreshLibrary();
             break;
@@ -1077,6 +1181,17 @@ export const useAppStore = defineStore("app", () => {
       snapshot.value = ensureWebEngine().getSnapshot();
     } else {
       playerMode.value = "native";
+      if (transport.getCloudStatus) {
+        try {
+          const status = await transport.getCloudStatus();
+          cloudStatus.value = status;
+          currentUser.value = status.connected ? status.user : null;
+          serverHealth.value = status.connected ? status.health : null;
+        } catch {
+          cloudStatus.value = null;
+          currentUser.value = null;
+        }
+      }
       snapshot.value = await transport.getSnapshot();
     }
 
@@ -1103,11 +1218,13 @@ export const useAppStore = defineStore("app", () => {
     showDrawer,
     drawerTab,
     showQrModal,
+    showCloudModal,
     showNewPlaylistModal,
     desktopLyricVisible,
     pipLyricActive,
     actionSheetTrack,
     serverHealth,
+    cloudStatus,
     currentUser,
     isMultiUserMode,
     isServerAdmin,
@@ -1195,6 +1312,12 @@ export const useAppStore = defineStore("app", () => {
     registerAccount,
     changeAccountPassword,
     logoutAccount,
+    probeCloudServer,
+    connectCloudLogin,
+    connectCloudSetup,
+    connectCloudRegister,
+    disconnectCloud,
+    syncCloudNow,
     init,
   };
 });

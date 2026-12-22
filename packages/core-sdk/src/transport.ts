@@ -5,6 +5,7 @@ import type {
   AuthState,
   BiliFavFolder,
   CacheStats,
+  CloudConnectionStatus,
   CoreEvent,
   ImportJob,
   ImportJobItem,
@@ -135,6 +136,29 @@ export interface CoreTransport {
     expires_in_hours?: number | null;
   }): Promise<InviteCodeInfo>;
   adminRevokeInvite?(code: string): Promise<void>;
+  getCloudStatus?(): Promise<CloudConnectionStatus>;
+  probeCloudServer?(serverUrl: string): Promise<{ normalizedUrl: string; health: ServerHealth }>;
+  connectCloudLogin?(
+    serverUrl: string,
+    username: string,
+    password: string
+  ): Promise<CloudConnectionStatus>;
+  connectCloudSetup?(req: {
+    serverUrl: string;
+    username: string;
+    display_name?: string;
+    password: string;
+    setup_password?: string;
+  }): Promise<CloudConnectionStatus>;
+  connectCloudRegister?(req: {
+    serverUrl: string;
+    username: string;
+    display_name?: string;
+    password: string;
+    invite_code?: string;
+  }): Promise<CloudConnectionStatus>;
+  disconnectCloud?(): Promise<CloudConnectionStatus>;
+  syncCloudNow?(): Promise<void>;
   getRemoteSnapshot?(): Promise<PlayerSnapshot>;
   dispatchRemoteCommand?(cmd: AppCommand): Promise<void>;
   subscribe(

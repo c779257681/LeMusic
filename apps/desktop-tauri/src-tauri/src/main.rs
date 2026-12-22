@@ -1,17 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cloud;
+
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use cloud::{CloudBridge, CloudHttpResponse};
 use lemusic_core::LeMusicCore;
 use lemusic_domain::{
-    AppCommand, AppSettings, AudioDeviceInfo, AuthState, BiliFavFolder, CacheStats, CoreEvent,
-    EventSink, ImportJob, ImportJobItem, LanServerStatus, PinSourceRequest, PlaybackReport,
-    PlayerSnapshot, Playlist, PlaylistDetail, PreparedAudioTrack, QrLoginPollResult,
-    QrLoginSession, QualityTier, RecommendationFeedbackEntry, RecommendationItem,
-    ResolveSourceRequest, ResolveSourceResponse, SearchRequest, SearchResponse, SearchSuggestion,
-    TasteProfileSummary, Track,
+    AppCommand, AppSettings, AudioDeviceInfo, AuthState, BiliFavFolder, CacheStats,
+    CloudConnectionStatus, CoreEvent, EventSink, ImportJob, ImportJobItem, LanServerStatus,
+    PinSourceRequest, PlaybackReport, PlayerSnapshot, Playlist, PlaylistDetail, PreparedAudioTrack,
+    QrLoginPollResult, QrLoginSession, QualityTier, RecommendationFeedbackEntry,
+    RecommendationItem, ResolveSourceRequest, ResolveSourceResponse, SearchRequest, SearchResponse,
+    SearchSuggestion, ServerHealth, TasteProfileSummary, Track,
 };
 use lemusic_http::{start_server, HttpServerConfig, HttpServerHandle};
 use lemusic_platform_win::create_windows_adapters;
@@ -41,6 +44,7 @@ struct LanServerState {
 struct AppState {
     core: Arc<LeMusicCore>,
     lan: Mutex<LanServerState>,
+    cloud: Arc<CloudBridge>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -408,6 +412,144 @@ fn open_external_url(url: String) -> CmdResult<()> {
     Ok(())
 }
 
+// ---- Shared Cloud Account Sync Bridge (Desktop <-> Web Server) ----
+
+#[tauri::command]
+async fn cloud_get_status(state: State<'_, AppState>) -> CmdResult<CloudConnectionStatus> {
+    Ok(state.cloud.restore_or_check_status(&state.core).await)
+}
+
+#[tauri::command]
+async fn cloud_probe_server(
+    state: State<'_, AppState>,
+    server_url: String,
+) -> CmdResult<(String, ServerHealth)> {
+    state.cloud.probe_server(&server_url).await
+}
+
+#[tauri::command]
+async fn cloud_login(
+    state: State<'_, AppState>,
+    server_url: String,
+    username: String,
+    password: String,
+) -> CmdResult<CloudConnectionStatus> {
+    state
+        .cloud
+        .authenticate_and_connect(
+            &state.core,
+            &server_url,
+            "/api/v1/accounts/login",
+            serde_json::json!({ "username": username, "password": password }),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn cloud_setup_admin(
+    state: State<'_, AppState>,
+    server_url: String,
+    username: String,
+    display_name: Option<String>,
+    password: String,
+    setup_password: Option<String>,
+) -> CmdResult<CloudConnectionStatus> {
+    state
+        .cloud
+        .authenticate_and_connect(
+            &state.core,
+            &server_url,
+            "/api/v1/accounts/setup",
+            serde_json::json!({
+                "username": username,
+                "display_name": display_name,
+                "password": password,
+                "setup_password": setup_password
+            }),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn cloud_register(
+    state: State<'_, AppState>,
+    server_url: String,
+    username: String,
+    display_name: Option<String>,
+    password: String,
+    invite_code: Option<String>,
+) -> CmdResult<CloudConnectionStatus> {
+    state
+        .cloud
+        .authenticate_and_connect(
+            &state.core,
+            &server_url,
+            "/api/v1/accounts/register",
+            serde_json::json!({
+                "username": username,
+                "display_name": display_name,
+                "password": password,
+                "invite_code": invite_code
+            }),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn cloud_disconnect(state: State<'_, AppState>) -> CmdResult<CloudConnectionStatus> {
+    Ok(state.cloud.disconnect(&state.core).await)
+}
+
+#[tauri::command]
+async fn cloud_request(
+    state: State<'_, AppState>,
+    method: String,
+    path: String,
+    body: Option<String>,
+) -> CmdResult<CloudHttpResponse> {
+    state.cloud.request(&state.core, &method, &path, body).await
+}
+
+#[tauri::command]
+fn cloud_get_ws_url(state: State<'_, AppState>) -> Option<String> {
+    state.cloud.get_ws_url()
+}
+
+#[tauri::command]
+async fn cloud_sync_bili_credentials(state: State<'_, AppState>) -> CmdResult<AuthState> {
+    state
+        .cloud
+        .sync_bili_credentials_bidirectional(&state.core)
+        .await
+}
+
+#[tauri::command]
+async fn cloud_push_bili_credentials(state: State<'_, AppState>) -> CmdResult<AuthState> {
+    state
+        .cloud
+        .push_bili_credentials_from_local(&state.core)
+        .await
+}
+
+#[tauri::command]
+async fn cloud_pull_bili_credentials(state: State<'_, AppState>) -> CmdResult<AuthState> {
+    state
+        .cloud
+        .pull_bili_credentials_to_local(&state.core)
+        .await
+}
+
+#[tauri::command]
+fn apply_synced_settings_local(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> CmdResult<AppSettings> {
+    state
+        .core
+        .apply_synced_settings_local(&settings)
+        .map_err(map_err)
+}
+
 fn main() {
     tracing_subscriber::fmt::init();
 
@@ -422,6 +564,13 @@ fn main() {
 
     let (adapters, win_media) = create_windows_adapters();
     let core = LeMusicCore::new(adapters).expect("无法初始化 LeMusicCore");
+    let cloud = Arc::new(CloudBridge::new());
+
+    // Automatically forward desktop local playback telemetry to cloud when connected
+    let cloud_for_hook = Arc::clone(&cloud);
+    core.set_play_event_hook(Some(Arc::new(move |report| {
+        cloud_for_hook.spawn_forward_playback_report(report);
+    })));
 
     let core_setup = Arc::clone(&core);
 
@@ -434,6 +583,7 @@ fn main() {
                 urls: vec![],
                 auth_required: false,
             }),
+            cloud,
         })
         .setup(move |app| {
             core_setup.register_sink(Arc::new(TauriEventSink {
@@ -561,6 +711,18 @@ fn main() {
             toggle_desktop_lyric,
             set_lyric_click_through,
             open_external_url,
+            cloud_get_status,
+            cloud_probe_server,
+            cloud_login,
+            cloud_setup_admin,
+            cloud_register,
+            cloud_disconnect,
+            cloud_request,
+            cloud_get_ws_url,
+            cloud_sync_bili_credentials,
+            cloud_push_bili_credentials,
+            cloud_pull_bili_credentials,
+            apply_synced_settings_local,
         ])
         .run(tauri::generate_context!())
         .expect("启动 LeMusic 桌面端失败");

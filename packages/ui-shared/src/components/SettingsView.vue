@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onMounted, ref, watch } from "vue";
 import {
   Sliders,
   HardDrive,
@@ -19,6 +19,8 @@ import {
   Ban,
   CheckCircle2,
   User as UserIcon,
+  Cloud,
+  RefreshCw,
 } from "lucide-vue-next";
 import { getShell, getTransport, useAppStore } from "@lemusic/app-state";
 import type { AppSettings, InviteCodeInfo, UserProfile, UserRole } from "@lemusic/core-sdk";
@@ -30,6 +32,7 @@ const localSettings = ref<AppSettings | null>(null);
 const lanPort = ref(19730);
 const lanPassword = ref("");
 const lanBusy = ref(false);
+const cloudSyncBusy = ref(false);
 
 // Self-service password change
 const showPwForm = ref(false);
@@ -73,6 +76,41 @@ onMounted(async () => {
     await refreshAdminData();
   }
 });
+
+watch(
+  () => store.settings,
+  (next) => {
+    if (next) {
+      localSettings.value = JSON.parse(JSON.stringify(next));
+    }
+  }
+);
+
+watch(
+  () => [store.isMultiUserMode, store.isServerAdmin],
+  ([multi, admin]) => {
+    if (multi && admin) {
+      void refreshAdminData();
+    } else {
+      adminUsers.value = [];
+      adminInvites.value = [];
+    }
+  }
+);
+
+async function triggerCloudSync() {
+  cloudSyncBusy.value = true;
+  try {
+    await store.syncCloudNow();
+    if (store.isServerAdmin) {
+      await refreshAdminData();
+    }
+  } catch (e) {
+    store.pushToast("error", e instanceof Error ? e.message : String(e));
+  } finally {
+    cloudSyncBusy.value = false;
+  }
+}
 
 async function refreshAdminData() {
   const t = getTransport();
@@ -313,7 +351,31 @@ async function toggleLanServer() {
   <div v-if="localSettings" class="space-y-6 max-w-4xl">
     <h2 class="text-lg md:text-xl font-bold text-[var(--lm-text)]">账号、音质与系统设置</h2>
 
-    <!-- Multi-user Server Account Card -->
+    <!-- Desktop-Only: Connect to Cloud Account Banner (when currently in local offline mode) -->
+    <div
+      v-if="shell.capabilities.supportsCloudSync && !store.cloudStatus?.connected"
+      class="p-4 rounded-2xl bg-[var(--lm-surface)] border border-dashed border-[var(--lm-accent)]/50 flex flex-wrap items-center justify-between gap-4"
+    >
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-11 h-11 rounded-full bg-[var(--lm-accent-soft)] text-[var(--lm-accent)] flex items-center justify-center shrink-0">
+          <Cloud class="w-5 h-5" />
+        </div>
+        <div class="min-w-0">
+          <div class="text-sm font-bold text-[var(--lm-text)]">连接云端账户（与手机/浏览器共用账户与设置）</div>
+          <div class="text-xs text-[var(--lm-text-secondary)] mt-0.5">
+            登录后实时同步歌单、我喜欢、播放历史、EQ/主题设置与音源登录态；音频仍由本机直连播放，不消耗服务器流量
+          </div>
+        </div>
+      </div>
+      <button
+        @click="store.showCloudModal = true"
+        class="px-4 py-1.5 rounded-full bg-[var(--lm-accent)] hover:bg-[var(--lm-accent-hover)] text-white text-xs font-semibold cursor-pointer shrink-0"
+      >
+        连接云端账号
+      </button>
+    </div>
+
+    <!-- Multi-user Server Account Card (Web or Desktop connected to Cloud) -->
     <div
       v-if="store.isMultiUserMode && store.currentUser"
       class="p-4 rounded-2xl bg-[var(--lm-surface)] border border-[var(--lm-border)] space-y-3"
@@ -339,12 +401,25 @@ async function toggleLanServer() {
               </span>
             </div>
             <div class="text-xs text-[var(--lm-text-secondary)] mt-0.5">
-              个人歌单、收藏、播放记录与推荐模型已独立隔离存储
+              <template v-if="store.cloudStatus?.connected && store.cloudStatus.server_url">
+                已同步至 <span class="font-mono">{{ store.cloudStatus.server_url }}</span> · 歌单、设置与音源状态实时互通（本机直连播放）
+              </template>
+              <template v-else>
+                个人歌单、收藏、播放记录与推荐模型已独立隔离存储
+              </template>
             </div>
           </div>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="store.cloudStatus?.connected"
+            @click="triggerCloudSync"
+            :disabled="cloudSyncBusy"
+            class="px-3.5 py-1.5 rounded-full border border-[var(--lm-border)] hover:border-[var(--lm-accent)] text-xs flex items-center gap-1.5 cursor-pointer text-[var(--lm-text)] disabled:opacity-60"
+          >
+            <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': cloudSyncBusy }" /> 立即同步
+          </button>
           <button
             @click="showPwForm = !showPwForm"
             class="px-3.5 py-1.5 rounded-full border border-[var(--lm-border)] hover:border-[var(--lm-accent)] text-xs flex items-center gap-1.5 cursor-pointer text-[var(--lm-text)]"
@@ -355,7 +430,8 @@ async function toggleLanServer() {
             @click="store.logoutAccount()"
             class="px-3.5 py-1.5 rounded-full border border-[var(--lm-border)] hover:border-rose-500 hover:text-rose-500 text-xs flex items-center gap-1.5 cursor-pointer"
           >
-            <LogOut class="w-3.5 h-3.5" /> 退出账号
+            <LogOut class="w-3.5 h-3.5" />
+            {{ store.cloudStatus?.connected ? "断开云端" : "退出账号" }}
           </button>
         </div>
       </div>
@@ -896,9 +972,9 @@ async function toggleLanServer() {
         <div class="text-sm font-bold text-[var(--lm-text)] flex items-center gap-2">
           <HardDrive class="w-4 h-4 text-[var(--lm-accent)] shrink-0" />
           {{
-            store.isMultiUserMode
+            shell.capabilities.hostKind !== "desktop-tauri" && store.isMultiUserMode
               ? "服务端共享音频缓存（所有成员自动复用）"
-              : `音频磁盘缓存（${store.cacheStats.is_portable ? "便携/容器卷" : "标准模式"}）`
+              : `本地音频磁盘缓存（${store.cacheStats.is_portable ? "便携/容器卷" : "标准模式"}）`
           }}
         </div>
         <div class="text-xs text-[var(--lm-text-secondary)]">
@@ -919,7 +995,7 @@ async function toggleLanServer() {
           <Download class="w-3.5 h-3.5" /> 导出我的备份
         </button>
         <button
-          v-if="!store.isMultiUserMode || store.isServerAdmin"
+          v-if="shell.capabilities.hostKind === 'desktop-tauri' || !store.isMultiUserMode || store.isServerAdmin"
           @click="clearCache"
           class="px-3.5 py-2 rounded-xl bg-rose-500/10 text-rose-500 hover:bg-rose-500/20 text-xs flex items-center gap-1.5 cursor-pointer"
         >
