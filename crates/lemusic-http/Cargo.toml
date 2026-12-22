@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 lemusic-domain.workspace = true
+lemusic-ai.workspace = true
 lemusic-core.workspace = true
 lemusic-platform-server.workspace = true
 tokio.workspace = true

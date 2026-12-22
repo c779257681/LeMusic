@@ -3,6 +3,17 @@ pub type Tags = BTreeMap<String, f32>;
 
 // Only explicit evidence. Do not infer language from a video title's script.
 const TERMS: &str = include_str!("tags.txt");
+
+/// Return all canonical tag names from the built-in recommender taxonomy.
+pub fn canonical_tag_names() -> Vec<String> {
+    TERMS
+        .lines()
+        .filter_map(|line| {
+            let label = line.split('|').next()?.trim();
+            (!label.is_empty()).then(|| label.to_string())
+        })
+        .collect()
+}
 pub fn extract(text: &str, confidence: f32, tags: &mut Tags) {
     let text = text.to_lowercase();
     for line in TERMS.lines() {

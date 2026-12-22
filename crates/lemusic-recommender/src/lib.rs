@@ -3,6 +3,71 @@ mod profile;
 mod tags;
 use catalog::Song;
 pub use catalog::{enrich, sync};
+pub use tags::canonical_tag_names;
+
+/// Count rule-extracted tags from a track's title, description and lyrics.
+pub fn count_rule_tags(origin_title: &str, desc: &str, lyrics: Option<&str>) -> usize {
+    let mut t = Tags::new();
+    tags::extract(origin_title, 0.85, &mut t);
+    tags::extract(&desc.chars().take(400).collect::<String>(), 0.45, &mut t);
+    if let Some(lrc) = lyrics {
+        tags::extract(&lrc.chars().take(1500).collect::<String>(), 0.25, &mut t);
+    }
+    t.len()
+}
+
+/// Persist AI-extracted semantic tags into the recommender's tag store (`video_tags` & `songs`),
+/// merging with any existing higher-confidence tags.
+pub fn save_ai_tags(db: &Storage, track_id: &str, ai_tags: &[(String, f32)]) -> DomainResult<()> {
+    if ai_tags.is_empty() {
+        return Ok(());
+    }
+    let mut merged = db.rec_get::<Tags>("video_tags", track_id)?.unwrap_or_default();
+    for (tag, weight) in ai_tags {
+        let entry = merged.entry(tag.clone()).or_default();
+        *entry = entry.max(weight.clamp(0.25, 0.95));
+    }
+    db.rec_put("video_tags", track_id, &merged)?;
+    if let Some(mut s) = db.rec_get::<Song>("songs", track_id)? {
+        for (tag, weight) in &merged {
+            let entry = s.tags.entry(tag.clone()).or_default();
+            *entry = entry.max(*weight);
+        }
+        db.rec_put("songs", track_id, &s)?;
+    }
+    Ok(())
+}
+
+/// Recall offline catalog tracks that match any of the requested semantic tags (used by AI query rewrite).
+pub fn recall_songs_by_tags(db: &Storage, wanted_tags: &[String], limit: usize) -> Vec<(Track, f32)> {
+    if wanted_tags.is_empty() || limit == 0 {
+        return vec![];
+    }
+    let Ok(songs) = db.rec_list::<Song>("songs") else {
+        return vec![];
+    };
+    let mut scored: Vec<(Track, f32)> = songs
+        .into_iter()
+        .filter_map(|s| {
+            let mut sum = 0.0f32;
+            let mut hits = 0usize;
+            for wt in wanted_tags {
+                if let Some(&w) = s.tags.get(wt) {
+                    sum += w;
+                    hits += 1;
+                }
+            }
+            if hits == 0 {
+                return None;
+            }
+            let score = (hits as f32 * 25.0 + sum * 20.0).min(95.0);
+            Some((s.track, score))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.truncate(limit);
+    scored
+}
 use chrono::{Local, Timelike, Utc};
 use lemusic_domain::{
     AnalysisStatus, DomainError, DomainResult, PlayEventType, RecommendationFeedbackEntry,

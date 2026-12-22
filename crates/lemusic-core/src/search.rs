@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use lemusic_ai::{AiMatchRerankInput, MatchRerankCandidate};
 use lemusic_domain::{
-    AnalysisStatus, ArtistCard, BiliSearchCandidate, CoreEvent, DomainError, DomainResult,
-    PinSourceRequest, QueryKind, ResolveSourceRequest, ResolveSourceResponse, SearchDegradeInfo,
-    SearchIntent, SearchMode, SearchRequest, SearchResponse, SearchResultItem, SearchScope,
-    SearchSort, SearchSuggestion, SearchVersionFilter, SourceBindStatus, TitleConfidence, Track,
-    VersionTag, WorkSourceMapping,
+    AiQueryRewriteInfo, AnalysisStatus, ArtistCard, BiliSearchCandidate, CoreEvent, DomainError,
+    DomainResult, PinSourceRequest, QueryKind, ResolveSourceRequest, ResolveSourceResponse,
+    SearchDegradeInfo, SearchIntent, SearchMode, SearchRequest, SearchResponse, SearchResultItem,
+    SearchScope, SearchSort, SearchSuggestion, SearchVersionFilter, SourceBindStatus,
+    TitleConfidence, Track, VersionTag, WorkSourceMapping,
 };
 use lemusic_provider::{search_public_catalog, BiliPagedSearch, CatalogSearchResult};
 use lemusic_search::{
@@ -150,6 +151,7 @@ impl LeMusicCore {
                     external_platform: None,
                     suggest_expand_all_zones: false,
                     degrade: None,
+                    ai_rewrite: None,
                 })
             }
             ParsedInputIntent::BiliAid {
@@ -186,6 +188,7 @@ impl LeMusicCore {
                     external_platform: None,
                     suggest_expand_all_zones: false,
                     degrade: None,
+                    ai_rewrite: None,
                 })
             }
             ParsedInputIntent::BiliFav { media_id } => {
@@ -225,6 +228,7 @@ impl LeMusicCore {
                     external_platform: None,
                     suggest_expand_all_zones: false,
                     degrade: None,
+                    ai_rewrite: None,
                 })
             }
             ParsedInputIntent::BiliSpace { mid } => {
@@ -267,6 +271,7 @@ impl LeMusicCore {
                     external_platform: None,
                     suggest_expand_all_zones: false,
                     degrade: None,
+                    ai_rewrite: None,
                 })
             }
             ParsedInputIntent::ExternalPlaylistHint { platform, raw_url } => Ok(SearchResponse {
@@ -290,6 +295,7 @@ impl LeMusicCore {
                 external_platform: Some(platform),
                 suggest_expand_all_zones: false,
                 degrade: None,
+                ai_rewrite: None,
             }),
             ParsedInputIntent::LocalOnly { query } => {
                 self.search_local_only(&query, req.version, page, page_size)
@@ -308,13 +314,62 @@ impl LeMusicCore {
     async fn search_keyword_dual_track(
         &self,
         query: String,
-        req: SearchRequest,
+        mut req: SearchRequest,
         page: u32,
         page_size: u32,
     ) -> DomainResult<SearchResponse> {
         let known_artists = self.storage.list_known_artists().unwrap_or_default();
         let verified_mids = self.storage.list_verified_label_mids().unwrap_or_default();
-        let analysis = classify_query(&query, &known_artists);
+        let mut analysis = classify_query(&query, &known_artists);
+        let original_query = query.clone();
+        let mut effective_query = query.clone();
+        let mut ai_rewrite_info: Option<AiQueryRewriteInfo> = None;
+
+        // AI Task 4 (query_rewrite): Rewrite natural-language / mood / scene / vague-memory queries
+        if page == 1
+            && analysis.kind == QueryKind::SongOrGeneral
+            && analysis.target_artist.is_none()
+            && analysis.target_song.is_none()
+        {
+            if let Some(ai) = self.active_ai() {
+                if let Some(rw) = ai.rewrite_query(&query, false).await {
+                    let candidate_q = match (&rw.artist_hint, &rw.song_hint) {
+                        (Some(a), Some(s)) => format!("{a} {s}"),
+                        (None, Some(s)) => s.clone(),
+                        (Some(a), None) => a.clone(),
+                        (None, None) => rw
+                            .rewritten_queries
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| query.clone()),
+                    };
+                    if !candidate_q.trim().is_empty() {
+                        effective_query = candidate_q;
+                        analysis = classify_query(&effective_query, &known_artists);
+                    }
+                    if req.version == SearchVersionFilter::All {
+                        if let Some(vh) = rw.version_hint.as_deref() {
+                            req.version = match vh {
+                                "original_only" => SearchVersionFilter::OriginalOnly,
+                                "live" => SearchVersionFilter::Live,
+                                "cover" => SearchVersionFilter::Cover,
+                                "instrumental" => SearchVersionFilter::Instrumental,
+                                _ => SearchVersionFilter::All,
+                            };
+                        }
+                    }
+                    ai_rewrite_info = Some(AiQueryRewriteInfo {
+                        original_query: original_query.clone(),
+                        effective_query: effective_query.clone(),
+                        artist_hint: rw.artist_hint,
+                        song_hint: rw.song_hint,
+                        tags: rw.tags,
+                        reason: rw.reason,
+                    });
+                }
+            }
+        }
+
         let use_catalog = self.settings.read().use_catalog_search;
 
         let effective_mode = match req.mode {
@@ -333,10 +388,10 @@ impl LeMusicCore {
             }
         };
 
-        if effective_mode == SearchMode::MusicCatalog {
+        let mut resp = if effective_mode == SearchMode::MusicCatalog {
             match self
                 .search_track_a_catalog(
-                    &query,
+                    &effective_query,
                     &analysis,
                     req.scope,
                     req.sort,
@@ -347,12 +402,12 @@ impl LeMusicCore {
                 )
                 .await
             {
-                Ok(resp) if !resp.items.is_empty() || page > 1 => return Ok(resp),
+                Ok(resp) if !resp.items.is_empty() || page > 1 => resp,
                 Ok(_) | Err(_) => {
                     // Transparently degrade to Track B (Bilibili Enhanced Direct Search)
                     let mut fallback = self
                         .search_track_b_bili(
-                            &query,
+                            &effective_query,
                             &analysis,
                             req.scope,
                             req.tid,
@@ -372,24 +427,65 @@ impl LeMusicCore {
                             fallback_to_local: false,
                         });
                     }
-                    return Ok(fallback);
+                    fallback
                 }
             }
+        } else {
+            self.search_track_b_bili(
+                &effective_query,
+                &analysis,
+                req.scope,
+                req.tid,
+                req.sort,
+                req.version,
+                page,
+                page_size,
+                &known_artists,
+                &verified_mids,
+            )
+            .await?
+        };
+
+        // Attach AI rewrite metadata & merge tag-recalled local catalog songs when tags were inferred
+        if let Some(info) = ai_rewrite_info {
+            if !info.tags.is_empty() && page == 1 {
+                let tag_hits =
+                    lemusic_recommender::recall_songs_by_tags(&self.storage, &info.tags, 6);
+                let mut existing_ids: HashSet<String> = resp
+                    .local_matches
+                    .iter()
+                    .map(|i| i.track.id.clone())
+                    .collect();
+                for (t, sc) in tag_hits {
+                    if !existing_ids.insert(t.id.clone()) {
+                        continue;
+                    }
+                    let wk = canonical_work_key(&t.artist, &t.title);
+                    resp.local_matches.push(SearchResultItem {
+                        artist_reliable: !t.artist.is_empty() && t.artist != "未知歌手",
+                        uploader: t.album.clone().unwrap_or_default(),
+                        uploader_mid: 0,
+                        is_verified_label: false,
+                        play_count: 0,
+                        tid: 3,
+                        part_count: None,
+                        version_tags: vec![],
+                        in_library: t.is_liked,
+                        rank_score: sc,
+                        badges: vec!["AI场景匹配".into()],
+                        work_key: Some(wk),
+                        source_status: SourceBindStatus::Ready,
+                        title_confidence: TitleConfidence::ParsedHigh,
+                        track: t,
+                        alternatives: vec![],
+                    });
+                }
+            }
+            resp.query = original_query;
+            resp.ai_rewrite = Some(info);
         }
 
-        self.search_track_b_bili(
-            &query,
-            &analysis,
-            req.scope,
-            req.tid,
-            req.sort,
-            req.version,
-            page,
-            page_size,
-            &known_artists,
-            &verified_mids,
-        )
-        .await
+        Ok(resp)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -482,6 +578,7 @@ impl LeMusicCore {
                             retry_after_sec: None,
                             fallback_to_local: true,
                         }),
+                        ai_rewrite: None,
                     });
                 }
                 return Err(e);
@@ -690,6 +787,7 @@ impl LeMusicCore {
             external_platform: None,
             suggest_expand_all_zones: false,
             degrade: None,
+            ai_rewrite: None,
         })
     }
 
@@ -779,6 +877,7 @@ impl LeMusicCore {
                         retry_after_sec: self.provider.interactive_cooldown_remaining_sec().or(Some(30)),
                         fallback_to_local: true,
                     }),
+                    ai_rewrite: None,
                 });
             }
             Err(e) => return Err(e),
@@ -899,6 +998,7 @@ impl LeMusicCore {
             external_platform: None,
             suggest_expand_all_zones,
             degrade: None,
+            ai_rewrite: None,
         })
     }
 
@@ -951,6 +1051,7 @@ impl LeMusicCore {
             external_platform: None,
             suggest_expand_all_zones: false,
             degrade: None,
+            ai_rewrite: None,
         })
     }
 
@@ -1424,6 +1525,62 @@ impl LeMusicCore {
         let mut top5: Vec<SearchResultItem> = scored.into_iter().take(5).map(|(_, it)| it).collect();
         self.hydrate_search_items(&mut top5);
 
+        // AI Task 2 (match_rerank): Disambiguate Top-5 source candidates when rule score is low or close
+        if top5.len() >= 2 {
+            if let Some(ai) = self.active_ai() {
+                let best_rule = top5[0].rank_score;
+                let score_gap = (top5[0].rank_score - top5[1].rank_score).max(0.0);
+                let rerank_in = AiMatchRerankInput {
+                    target_title: req.title.clone(),
+                    target_artist: req.artist.clone(),
+                    target_album: req.album.clone(),
+                    target_duration_ms: req.reference_duration_ms,
+                    allow_covers: req.allow_covers,
+                    prefer_official: true,
+                    candidates: top5
+                        .iter()
+                        .filter_map(|it| {
+                            Some(MatchRerankCandidate {
+                                bvid: it.track.bvid.clone()?,
+                                title: it.track.origin_title.clone(),
+                                uploader: it.uploader.clone(),
+                                duration_ms: it.track.total_dur_ms,
+                                play_count: it.play_count,
+                                rule_score: it.rank_score,
+                                is_music_zone: is_music_tid(it.tid),
+                            })
+                        })
+                        .collect(),
+                };
+                if let Some(rr) = ai
+                    .rerank_match(&rerank_in, best_rule, score_gap, false)
+                    .await
+                {
+                    if !rr.ordered_bvids.is_empty() {
+                        let mut reordered = Vec::with_capacity(top5.len());
+                        for bv in &rr.ordered_bvids {
+                            if let Some(pos) = top5
+                                .iter()
+                                .position(|it| it.track.bvid.as_deref() == Some(bv.as_str()))
+                            {
+                                reordered.push(top5.remove(pos));
+                            }
+                        }
+                        reordered.extend(top5);
+                        top5 = reordered;
+                    }
+                    if let Some(first) = top5.first_mut() {
+                        if !first.badges.iter().any(|b| b == "AI优选") {
+                            first.badges.push("AI优选".into());
+                        }
+                        if rr.is_confident_match && rr.confidence >= 0.82 {
+                            first.rank_score = first.rank_score.max(82.0);
+                        }
+                    }
+                }
+            }
+        }
+
         let best_score = top5.first().map(|i| i.rank_score).unwrap_or(0.0);
         let confidence = if best_score >= 75.0 {
             "high"
@@ -1653,10 +1810,32 @@ impl LeMusicCore {
         rerank_ctx: Option<&RerankContext<'_>>,
     ) -> Vec<SearchResultItem> {
         let now = Utc::now().timestamp();
+        let active_ai = self.active_ai();
         cands
             .into_iter()
             .map(|c| {
-                let parsed = parse_bili_title(&c.title, &c.uploader, parse_ctx);
+                let mut parsed = parse_bili_title(&c.title, &c.uploader, parse_ctx);
+                // Zero-latency SQLite AI cache hit for previously cleaned ambiguous titles
+                if matches!(
+                    parsed.confidence,
+                    TitleConfidence::ParsedLow | TitleConfidence::RawFallback
+                ) {
+                    if let Some(ref ai) = active_ai {
+                        if let Some(cached) = ai.parse_title_cached_only(&c.title, &c.uploader) {
+                            if !cached.title.is_empty() {
+                                parsed.title = cached.title;
+                            }
+                            if !cached.artist.is_empty() {
+                                parsed.artist = cached.artist;
+                                parsed.artist_reliable = true;
+                            }
+                            if parsed.album_hint.is_none() && cached.album.is_some() {
+                                parsed.album_hint = cached.album;
+                            }
+                            parsed.confidence = TitleConfidence::ParsedHigh;
+                        }
+                    }
+                }
                 let (score, badges) = if let Some(rc) = rerank_ctx {
                     score_bili_candidate(&c, &parsed, rc)
                 } else {
@@ -1991,5 +2170,6 @@ fn empty_response(
         external_platform: None,
         suggest_expand_all_zones: false,
         degrade: None,
+        ai_rewrite: None,
     }
 }

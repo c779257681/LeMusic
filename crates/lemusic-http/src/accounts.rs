@@ -81,6 +81,12 @@ impl AccountStore {
                 used_count    INTEGER NOT NULL DEFAULT 0,
                 revoked       INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS system_settings (
+                key           TEXT PRIMARY KEY,
+                value         TEXT NOT NULL,
+                updated_at    INTEGER NOT NULL
+            );
             "#,
         )
         .map_err(|e| DomainError::Storage(e.to_string()))?;
@@ -700,6 +706,28 @@ impl AccountStore {
         if affected == 0 {
             return Err(DomainError::NotFound("邀请码不存在".into()));
         }
+        Ok(())
+    }
+
+    pub fn get_system_setting(&self, key: &str) -> DomainResult<Option<String>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT value FROM system_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| DomainError::Storage(e.to_string()))
+    }
+
+    pub fn set_system_setting(&self, key: &str, value: &str) -> DomainResult<()> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            params![key, value, now],
+        )
+        .map_err(|e| DomainError::Storage(e.to_string()))?;
         Ok(())
     }
 

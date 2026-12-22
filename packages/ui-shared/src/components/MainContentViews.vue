@@ -13,12 +13,14 @@ import {
   FolderHeart,
   Trash2,
   Settings,
+  ShieldCheck,
 } from "lucide-vue-next";
 import { useAppStore } from "@lemusic/app-state";
 import type { Track } from "@lemusic/core-sdk";
 import TrackList from "./TrackList.vue";
 import ImportWorkbench from "./ImportWorkbench.vue";
 import SettingsView from "./SettingsView.vue";
+import AdminConsoleView from "./AdminConsoleView.vue";
 import SearchView from "./SearchView.vue";
 
 const store = useAppStore();
@@ -269,12 +271,21 @@ function playAll(tracks: Track[]) {
   <div v-else-if="store.activeView === 'library'" class="space-y-5">
     <div class="flex items-center justify-between">
       <h1 class="text-xl font-extrabold text-[var(--lm-text)]">我的音乐</h1>
-      <button
-        @click="store.activeView = 'settings'"
-        class="px-3 py-1.5 rounded-full bg-[var(--lm-surface)] border border-[var(--lm-border)] text-xs flex items-center gap-1.5"
-      >
-        <Settings class="w-3.5 h-3.5" /> 设置
-      </button>
+      <div class="flex items-center gap-2">
+        <button
+          v-if="store.canAccessAdmin"
+          @click="store.activeView = 'admin'"
+          class="px-3 py-1.5 rounded-full bg-[var(--lm-accent-soft)] text-[var(--lm-accent)] text-xs font-semibold flex items-center gap-1"
+        >
+          <ShieldCheck class="w-3.5 h-3.5" /> 管理
+        </button>
+        <button
+          @click="store.activeView = 'settings'"
+          class="px-3 py-1.5 rounded-full bg-[var(--lm-surface)] border border-[var(--lm-border)] text-xs flex items-center gap-1.5"
+        >
+          <Settings class="w-3.5 h-3.5" /> 设置
+        </button>
+      </div>
     </div>
 
     <div class="grid grid-cols-2 gap-3">
@@ -510,6 +521,9 @@ function playAll(tracks: Track[]) {
 
   <!-- VIEW 8: Settings -->
   <SettingsView v-else-if="store.activeView === 'settings'" />
+
+  <!-- VIEW 9: Admin Console (/admin) -->
+  <AdminConsoleView v-else-if="store.activeView === 'admin'" />
 
   <!-- Shared Modal: Create Playlist -->
   <div

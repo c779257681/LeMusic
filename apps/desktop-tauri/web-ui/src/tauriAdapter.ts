@@ -3,6 +3,20 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AuthRequiredError,
+  type AdminSystemConfig,
+  type AdminSystemConfigPatch,
+  type AiAdminOverview,
+  type AiCallLogEntry,
+  type AiGlobalConfig,
+  type AiPlaygroundRequest,
+  type AiPlaygroundResponse,
+  type AiProviderConfig,
+  type AiProviderTestRequest,
+  type AiProviderUpsert,
+  type AiTaskKind,
+  type AiTaskRouteConfig,
+  type AiTaskRoutePatch,
+  type AiTestResult,
   type AppCommand,
   type AppSettings,
   type AudioDeviceInfo,
@@ -530,6 +544,110 @@ export class TauriTransport implements CoreTransport {
 
   async adminRevokeInvite(code: string): Promise<void> {
     await this.cloudRequest("DELETE", `/api/v1/admin/invites/${encodeURIComponent(code)}`);
+  }
+
+  // ---- AI & System Admin Controls (Cloud Server when connected, Local Desktop Core when offline) ----
+
+  adminAiGetOverview(): Promise<AiAdminOverview> {
+    if (this.isCloudConnected) {
+      return this.cloudRequest<AiAdminOverview>("GET", "/api/v1/admin/ai/overview");
+    }
+    return invoke<AiAdminOverview>("admin_ai_overview");
+  }
+
+  adminAiUpdateConfig(config: AiGlobalConfig): Promise<AiGlobalConfig> {
+    if (this.isCloudConnected) {
+      return this.cloudRequest<AiGlobalConfig>("PUT", "/api/v1/admin/ai/config", config);
+    }
+    return invoke<AiGlobalConfig>("admin_ai_update_config", { config });
+  }
+
+  adminAiUpsertProvider(provider: AiProviderUpsert): Promise<AiProviderConfig> {
+    if (this.isCloudConnected) {
+      if (provider.id) {
+        return this.cloudRequest<AiProviderConfig>(
+          "PUT",
+          `/api/v1/admin/ai/providers/${encodeURIComponent(provider.id)}`,
+          provider
+        );
+      }
+      return this.cloudRequest<AiProviderConfig>("POST", "/api/v1/admin/ai/providers", provider);
+    }
+    return invoke<AiProviderConfig>("admin_ai_upsert_provider", { provider });
+  }
+
+  async adminAiDeleteProvider(id: string): Promise<void> {
+    if (this.isCloudConnected) {
+      await this.cloudRequest("DELETE", `/api/v1/admin/ai/providers/${encodeURIComponent(id)}`);
+      return;
+    }
+    await invoke<void>("admin_ai_delete_provider", { id });
+  }
+
+  adminAiTestProvider(req: AiProviderTestRequest): Promise<AiTestResult> {
+    if (this.isCloudConnected) {
+      return this.cloudRequest<AiTestResult>("POST", "/api/v1/admin/ai/providers/test", req);
+    }
+    return invoke<AiTestResult>("admin_ai_test_provider", { req });
+  }
+
+  adminAiUpdateRoute(task: AiTaskKind, patch: AiTaskRoutePatch): Promise<AiTaskRouteConfig> {
+    if (this.isCloudConnected) {
+      return this.cloudRequest<AiTaskRouteConfig>(
+        "PUT",
+        `/api/v1/admin/ai/routes/${encodeURIComponent(task)}`,
+        patch
+      );
+    }
+    return invoke<AiTaskRouteConfig>("admin_ai_update_route", { task, patch });
+  }
+
+  adminAiListLogs(task?: AiTaskKind | null, limit = 50): Promise<AiCallLogEntry[]> {
+    if (this.isCloudConnected) {
+      const qs = new URLSearchParams({ limit: String(limit) });
+      if (task) qs.set("task", task);
+      return this.cloudRequest<AiCallLogEntry[]>("GET", `/api/v1/admin/ai/logs?${qs.toString()}`);
+    }
+    return invoke<AiCallLogEntry[]>("admin_ai_list_logs", { task: task ?? null, limit });
+  }
+
+  async adminAiClearCache(task?: AiTaskKind | null): Promise<{ cleared: number }> {
+    if (this.isCloudConnected) {
+      return this.cloudRequest<{ cleared: number }>("POST", "/api/v1/admin/ai/cache/clear", {
+        task: task ?? null,
+      });
+    }
+    const cleared = await invoke<number>("admin_ai_clear_cache", { task: task ?? null });
+    return { cleared };
+  }
+
+  async adminAiResetCircuitBreaker(): Promise<void> {
+    if (this.isCloudConnected) {
+      await this.cloudRequest("POST", "/api/v1/admin/ai/circuit-breaker/reset");
+      return;
+    }
+    await invoke<void>("admin_ai_reset_circuit_breaker");
+  }
+
+  adminAiPlayground(req: AiPlaygroundRequest): Promise<AiPlaygroundResponse> {
+    if (this.isCloudConnected) {
+      return this.cloudRequest<AiPlaygroundResponse>("POST", "/api/v1/admin/ai/playground", req);
+    }
+    return invoke<AiPlaygroundResponse>("admin_ai_playground", { req });
+  }
+
+  adminGetSystemConfig(): Promise<AdminSystemConfig> {
+    if (this.isCloudConnected) {
+      return this.cloudRequest<AdminSystemConfig>("GET", "/api/v1/admin/system");
+    }
+    return invoke<AdminSystemConfig>("admin_get_system_config");
+  }
+
+  adminUpdateSystemConfig(patch: AdminSystemConfigPatch): Promise<AdminSystemConfig> {
+    if (this.isCloudConnected) {
+      return this.cloudRequest<AdminSystemConfig>("PATCH", "/api/v1/admin/system", patch);
+    }
+    return invoke<AdminSystemConfig>("admin_update_system_config", { patch });
   }
 
   resolveCoverUrl(rawUrl: string): string {

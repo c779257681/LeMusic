@@ -608,6 +608,10 @@ pub struct ServerHealth {
     pub registration_mode: String, // "invite_only" | "open" | "closed"
     #[serde(default)]
     pub current_user: Option<UserProfile>,
+    #[serde(default)]
+    pub ai_enabled: bool,
+    #[serde(default)]
+    pub site_notice: Option<String>,
 }
 
 /// Status of optional Desktop-embedded LAN Web Companion server

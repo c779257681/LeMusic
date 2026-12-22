@@ -1,5 +1,6 @@
 use super::*;
-use lemusic_provider::lyrics::{match_lyrics, timed};
+use lemusic_ai::{AiLyricsVerifyInput, LyricsVerifyCandidate};
+use lemusic_provider::lyrics::{match_lyrics, search_lyric_candidates, timed};
 
 impl LeMusicCore {
     pub(super) fn spawn_lyrics(self: &Arc<Self>, track: Track, force: bool) {
@@ -56,6 +57,56 @@ impl LeMusicCore {
         let mut found = match_lyrics(client, &t.title, artist, original, ms).await;
         if found.is_none() && !t.is_user_edited && !artist.is_empty() && original.contains(" - ") {
             found = match_lyrics(client, artist, &t.title, original, ms).await;
+        }
+        // AI Task 3 (lyrics_verify): Verify ambiguous/missing/untimed lyrics across all 4 sources
+        let needs_ai_verify = found.is_none()
+            || artist.is_empty()
+            || found.as_deref().is_some_and(|s| !timed(s));
+        if needs_ai_verify {
+            if let Some(ai) = self.active_ai() {
+                let cands = search_lyric_candidates(client, &t.title, artist, original, ms).await;
+                if !cands.is_empty() {
+                    let best_rule = cands[0].rule_score;
+                    let gap = cands
+                        .get(1)
+                        .map(|c| best_rule.saturating_sub(c.rule_score))
+                        .unwrap_or(100);
+                    let lv_input = AiLyricsVerifyInput {
+                        title: t.title.clone(),
+                        artist: artist.to_string(),
+                        origin_title: original.to_string(),
+                        duration_sec: ms / 1000,
+                        candidates: cands
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| LyricsVerifyCandidate {
+                                index: i,
+                                source: c.source.to_string(),
+                                title: c.title.clone(),
+                                artist: c.artist.clone(),
+                                duration_sec: c.duration_sec,
+                                rule_score: c.rule_score,
+                                is_synced: c.is_synced,
+                                preview: c.content.chars().take(180).collect(),
+                            })
+                            .collect(),
+                    };
+                    let force_verify = found.is_none();
+                    if let Some(ver) = ai
+                        .verify_lyrics(&lv_input, best_rule, gap, force_verify)
+                        .await
+                    {
+                        if let Some(idx) = ver.selected_index {
+                            if let Some(picked) = cands.get(idx) {
+                                found = Some(picked.content.clone());
+                            }
+                        } else if ver.confidence >= 0.7 {
+                            // AI explicitly determined none of the candidates match this track
+                            found = None;
+                        }
+                    }
+                }
+            }
         }
         if t.lyric_offset_ms != 0 && found.as_deref().is_some_and(timed) {
             return found;

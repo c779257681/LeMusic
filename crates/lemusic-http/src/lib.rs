@@ -16,9 +16,12 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use lemusic_ai::AiService;
 use lemusic_core::LeMusicCore;
 use lemusic_domain::{
-    AppCommand, BiliCredentials, DomainError, PinSourceRequest, PlaybackReport, QualityTier,
+    AdminSystemConfig, AdminSystemConfigPatch, AiGlobalConfig, AiPlaygroundRequest,
+    AiProviderTestRequest, AiProviderUpsert, AiTaskKind, AiTaskRoutePatch, AppCommand,
+    BiliCredentials, DomainError, PinSourceRequest, PlaybackReport, QualityTier,
     ResolveSourceRequest, SearchMode, SearchRequest, SearchScope, SearchSort, SearchVersionFilter,
     ServerHealth, Track, UserProfile, UserRole,
 };
@@ -425,10 +428,11 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
     if path == "/api/v1/health" && method == Method::GET {
         let query_token = query.get("token").map(|s| s.as_str());
         let health = match &state.backend {
-            CoreBackend::Single(_) => {
+            CoreBackend::Single(c) => {
                 let authenticated = state
                     .auth
                     .is_request_authenticated(req.headers(), query_token);
+                let ai_enabled = c.ai_service().map(|a| a.is_enabled()).unwrap_or(false);
                 ServerHealth {
                     ok: true,
                     version: env!("CARGO_PKG_VERSION").to_string(),
@@ -445,11 +449,14 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                     setup_requires_password: false,
                     registration_mode: "closed".to_string(),
                     current_user: None,
+                    ai_enabled,
+                    site_notice: None,
                 }
             }
             CoreBackend::Multi(rt) => {
                 let current_user = resolve_current_account(&state, req.headers(), query_token);
                 let needs_setup = rt.accounts().count_users().unwrap_or(0) == 0;
+                let notice = rt.site_notice();
                 ServerHealth {
                     ok: true,
                     version: env!("CARGO_PKG_VERSION").to_string(),
@@ -462,6 +469,8 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                     setup_requires_password: state.auth.requires_setup_password(),
                     registration_mode: rt.registration_mode().as_str().to_string(),
                     current_user,
+                    ai_enabled: rt.ai().is_enabled(),
+                    site_notice: (!notice.is_empty()).then_some(notice),
                 }
             }
         };
@@ -684,9 +693,11 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                 if user.role != UserRole::Admin {
                     return error_response(StatusCode::FORBIDDEN, "需要管理员权限");
                 }
-                return handle_admin_route(method, route, req, rt, user).await;
+                return handle_admin_route(method, route, &query, req, rt, user).await;
             }
         }
+    } else if route.starts_with("/admin/") {
+        return handle_single_admin_route(method, route, &query, req, &core, &state).await;
     }
 
     match (method.clone(), route) {
@@ -1026,14 +1037,269 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
     }
 }
 
+#[derive(Deserialize, Default)]
+struct ClearAiCacheReq {
+    #[serde(default)]
+    task: Option<AiTaskKind>,
+}
+
+async fn handle_single_admin_route(
+    method: Method,
+    route: &str,
+    query: &HashMap<String, String>,
+    req: Request<Incoming>,
+    core: &Arc<LeMusicCore>,
+    state: &GatewayState,
+) -> Response<HttpBody> {
+    if route.starts_with("/admin/ai/") {
+        let Some(ai) = core.ai_service() else {
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, "AI 服务未初始化");
+        };
+        return handle_ai_admin_route(method, route, query, req, &ai).await;
+    }
+    if route == "/admin/system" {
+        let ai = core.ai_service();
+        if method == Method::GET {
+            let ai_cfg = ai
+                .as_ref()
+                .and_then(|a| a.get_global_config().ok())
+                .unwrap_or_default();
+            return json_response(
+                StatusCode::OK,
+                &AdminSystemConfig {
+                    registration_mode: "closed".into(),
+                    site_notice: String::new(),
+                    ai_enabled: ai_cfg.enabled,
+                    allow_member_ai_assist: ai_cfg.allow_member_ai_assist,
+                    server_version: env!("CARGO_PKG_VERSION").to_string(),
+                    auth_mode: if state.auth.is_required() {
+                        "password".into()
+                    } else {
+                        "none".into()
+                    },
+                    user_count: 1,
+                },
+            );
+        }
+        if method == Method::PATCH {
+            let patch: AdminSystemConfigPatch = match read_json_body(req, 8192).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            if let Some(ref ai_svc) = ai {
+                if patch.ai_enabled.is_some() || patch.allow_member_ai_assist.is_some() {
+                    if let Ok(mut cfg) = ai_svc.get_global_config() {
+                        if let Some(en) = patch.ai_enabled {
+                            cfg.enabled = en;
+                        }
+                        if let Some(allow) = patch.allow_member_ai_assist {
+                            cfg.allow_member_ai_assist = allow;
+                        }
+                        if let Err(e) = ai_svc.update_global_config(cfg) {
+                            return domain_err_response(e);
+                        }
+                    }
+                }
+            }
+            let ai_cfg = ai
+                .as_ref()
+                .and_then(|a| a.get_global_config().ok())
+                .unwrap_or_default();
+            return json_response(
+                StatusCode::OK,
+                &AdminSystemConfig {
+                    registration_mode: "closed".into(),
+                    site_notice: String::new(),
+                    ai_enabled: ai_cfg.enabled,
+                    allow_member_ai_assist: ai_cfg.allow_member_ai_assist,
+                    server_version: env!("CARGO_PKG_VERSION").to_string(),
+                    auth_mode: if state.auth.is_required() {
+                        "password".into()
+                    } else {
+                        "none".into()
+                    },
+                    user_count: 1,
+                },
+            );
+        }
+    }
+    error_response(StatusCode::NOT_FOUND, "当前单用户模式不支持多用户管理接口")
+}
+
+async fn handle_ai_admin_route(
+    method: Method,
+    route: &str,
+    query: &HashMap<String, String>,
+    req: Request<Incoming>,
+    ai: &Arc<AiService>,
+) -> Response<HttpBody> {
+    match (method.clone(), route) {
+        (Method::GET, "/admin/ai/overview") => match ai.get_overview() {
+            Ok(ov) => json_response(StatusCode::OK, &ov),
+            Err(e) => domain_err_response(e),
+        },
+        (Method::PUT, "/admin/ai/config") => {
+            let body: AiGlobalConfig = match read_json_body(req, 16 * 1024).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match ai.update_global_config(body) {
+                Ok(saved) => json_response(StatusCode::OK, &saved),
+                Err(e) => domain_err_response(e),
+            }
+        }
+        (Method::GET, "/admin/ai/providers") => match ai.list_providers() {
+            Ok(list) => json_response(StatusCode::OK, &list),
+            Err(e) => domain_err_response(e),
+        },
+        (Method::POST, "/admin/ai/providers") => {
+            let body: AiProviderUpsert = match read_json_body(req, 32 * 1024).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match ai.upsert_provider(body) {
+                Ok(saved) => json_response(StatusCode::OK, &saved),
+                Err(e) => domain_err_response(e),
+            }
+        }
+        (Method::POST, "/admin/ai/providers/test") => {
+            let body: AiProviderTestRequest = match read_json_body(req, 32 * 1024).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let res = ai.test_provider(body).await;
+            json_response(StatusCode::OK, &res)
+        }
+        (Method::GET, "/admin/ai/routes") => match ai.list_task_routes() {
+            Ok(list) => json_response(StatusCode::OK, &list),
+            Err(e) => domain_err_response(e),
+        },
+        (Method::GET, "/admin/ai/stats") => match ai.get_usage_stats() {
+            Ok(st) => json_response(StatusCode::OK, &st),
+            Err(e) => domain_err_response(e),
+        },
+        (Method::GET, "/admin/ai/logs") => {
+            let task_filter = query
+                .get("task")
+                .filter(|s| !s.is_empty() && s.as_str() != "all")
+                .and_then(|s| AiTaskKind::from_str(s));
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(50)
+                .clamp(1, 200);
+            match ai.list_call_logs(task_filter, limit) {
+                Ok(logs) => json_response(StatusCode::OK, &logs),
+                Err(e) => domain_err_response(e),
+            }
+        }
+        (Method::POST, "/admin/ai/cache/clear") => {
+            let body: ClearAiCacheReq = read_json_body(req, 4096).await.unwrap_or_default();
+            match ai.clear_cache(body.task) {
+                Ok(cleared) => json_response(StatusCode::OK, &json!({ "cleared": cleared })),
+                Err(e) => domain_err_response(e),
+            }
+        }
+        (Method::POST, "/admin/ai/circuit-breaker/reset") => {
+            ai.reset_circuit_breaker();
+            json_response(StatusCode::OK, &json!({ "ok": true }))
+        }
+        (Method::POST, "/admin/ai/playground") => {
+            let body: AiPlaygroundRequest = match read_json_body(req, 64 * 1024).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let res = ai.playground_run(body).await;
+            json_response(StatusCode::OK, &res)
+        }
+        _ => {
+            // /admin/ai/providers/{id}/test
+            if let Some(rest) = route.strip_prefix("/admin/ai/providers/") {
+                if let Some(raw_id) = rest.strip_suffix("/test") {
+                    if !raw_id.contains('/') && method == Method::POST {
+                        let id = percent_decode_str(raw_id).decode_utf8_lossy().to_string();
+                        let res = ai
+                            .test_provider(AiProviderTestRequest {
+                                provider_id: Some(id),
+                                base_url: None,
+                                api_key: None,
+                                model: None,
+                                timeout_secs: None,
+                                env_var_name: None,
+                            })
+                            .await;
+                        return json_response(StatusCode::OK, &res);
+                    }
+                } else if !rest.contains('/') {
+                    let id = percent_decode_str(rest).decode_utf8_lossy().to_string();
+                    if method == Method::PUT {
+                        let mut body: AiProviderUpsert = match read_json_body(req, 32 * 1024).await {
+                            Ok(v) => v,
+                            Err(r) => return r,
+                        };
+                        body.id = Some(id);
+                        return match ai.upsert_provider(body) {
+                            Ok(saved) => json_response(StatusCode::OK, &saved),
+                            Err(e) => domain_err_response(e),
+                        };
+                    }
+                    if method == Method::DELETE {
+                        return match ai.delete_provider(&id) {
+                            Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+                            Err(e) => domain_err_response(e),
+                        };
+                    }
+                }
+            }
+            // /admin/ai/routes/{task}
+            if let Some(raw_task) = route.strip_prefix("/admin/ai/routes/") {
+                if !raw_task.contains('/') && method == Method::PUT {
+                    let task_str = percent_decode_str(raw_task).decode_utf8_lossy().to_string();
+                    let Some(task) = AiTaskKind::from_str(&task_str) else {
+                        return error_response(StatusCode::BAD_REQUEST, "未知的 AI 任务类型");
+                    };
+                    let patch: AiTaskRoutePatch = match read_json_body(req, 64 * 1024).await {
+                        Ok(v) => v,
+                        Err(r) => return r,
+                    };
+                    return match ai.update_task_route(task, patch) {
+                        Ok(updated) => json_response(StatusCode::OK, &updated),
+                        Err(e) => domain_err_response(e),
+                    };
+                }
+            }
+            error_response(StatusCode::NOT_FOUND, "AI 管理接口不存在")
+        }
+    }
+}
+
 async fn handle_admin_route(
     method: Method,
     route: &str,
+    query: &HashMap<String, String>,
     req: Request<Incoming>,
     rt: &Arc<MultiUserRuntime>,
     admin: &UserProfile,
 ) -> Response<HttpBody> {
+    if route.starts_with("/admin/ai/") {
+        return handle_ai_admin_route(method, route, query, req, rt.ai()).await;
+    }
+
     match (method.clone(), route) {
+        (Method::GET, "/admin/system") => match rt.get_system_config() {
+            Ok(cfg) => json_response(StatusCode::OK, &cfg),
+            Err(e) => domain_err_response(e),
+        },
+        (Method::PATCH, "/admin/system") => {
+            let patch: AdminSystemConfigPatch = match read_json_body(req, 8192).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match rt.patch_system_config(patch) {
+                Ok(cfg) => json_response(StatusCode::OK, &cfg),
+                Err(e) => domain_err_response(e),
+            }
+        }
         (Method::GET, "/admin/users") => match rt.accounts().list_users() {
             Ok(users) => json_response(StatusCode::OK, &users),
             Err(e) => domain_err_response(e),
@@ -1091,6 +1357,11 @@ async fn handle_admin_route(
                             Ok(profile) => {
                                 if profile.disabled {
                                     rt.evict_core(&profile.id);
+                                } else {
+                                    rt.update_core_admin_flag(
+                                        &profile.id,
+                                        profile.role == UserRole::Admin,
+                                    );
                                 }
                                 json_response(StatusCode::OK, &profile)
                             }
@@ -1889,6 +2160,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(forbidden_admin.status(), 403);
+
+        let forbidden_ai = client
+            .get(format!("{base}/api/v1/admin/ai/overview"))
+            .header("cookie", &member_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden_ai.status(), 403);
+
+        let forbidden_sys = client
+            .get(format!("{base}/api/v1/admin/system"))
+            .header("cookie", &member_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden_sys.status(), 403);
+
+        // 6b. Admin AI & System Config CRUD + API Key encryption/masking
+        let ov: lemusic_domain::AiAdminOverview = client
+            .get(format!("{base}/api/v1/admin/ai/overview"))
+            .header("cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!ov.config.enabled);
+        assert_eq!(ov.routes.len(), 5);
+
+        let saved_p: lemusic_domain::AiProviderConfig = client
+            .put(format!("{base}/api/v1/admin/ai/providers/deepseek"))
+            .header("cookie", &admin_cookie)
+            .header("x-lemusic", "1")
+            .json(&json!({
+                "name": "DeepSeek",
+                "preset": "deepseek",
+                "base_url": "https://api.deepseek.com",
+                "api_key": "sk-test-secret-99998888wxyz",
+                "default_model": "deepseek-chat",
+                "timeout_secs": 20,
+                "enabled": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(saved_p.has_api_key);
+        assert_eq!(saved_p.api_key_masked, "sk-****wxyz");
+
+        let sys_updated: AdminSystemConfig = client
+            .patch(format!("{base}/api/v1/admin/system"))
+            .header("cookie", &admin_cookie)
+            .header("x-lemusic", "1")
+            .json(&json!({
+                "registration_mode": "open",
+                "site_notice": "欢迎使用 LeMusic AI 版",
+                "ai_enabled": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sys_updated.registration_mode, "open");
+        assert_eq!(sys_updated.site_notice, "欢迎使用 LeMusic AI 版");
+        assert!(sys_updated.ai_enabled);
+
+        let health_after: ServerHealth = client
+            .get(format!("{base}/api/v1/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health_after.registration_mode, "open");
+        assert!(health_after.ai_enabled);
+        assert_eq!(
+            health_after.site_notice.as_deref(),
+            Some("欢迎使用 LeMusic AI 版")
+        );
 
         let forbidden_clear = client
             .post(format!("{base}/api/v1/commands"))

@@ -2106,6 +2106,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemusic-ai"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "lemusic-domain",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "lemusic-audio"
 version = "0.1.0"
 dependencies = [
@@ -2133,6 +2157,7 @@ name = "lemusic-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "lemusic-ai",
  "lemusic-audio",
  "lemusic-domain",
  "lemusic-importer",
@@ -2155,6 +2180,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -2170,6 +2196,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lemusic-ai",
  "lemusic-core",
  "lemusic-domain",
  "lemusic-platform-server",

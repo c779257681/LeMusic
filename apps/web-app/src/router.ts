@@ -35,6 +35,8 @@ function viewToUrl(
       return "/import";
     case "settings":
       return "/settings";
+    case "admin":
+      return "/admin";
   }
 }
 
@@ -92,6 +94,8 @@ export function useWebUrlRouter() {
         void store.refreshImportJobs();
       } else if (path === "/settings") {
         store.activeView = "settings";
+      } else if (path === "/admin") {
+        store.activeView = "admin";
       } else {
         store.activeView = "recommend";
       }

@@ -290,6 +290,8 @@ pub struct SearchResponse {
     pub external_platform: Option<String>,
     pub suggest_expand_all_zones: bool,
     pub degrade: Option<SearchDegradeInfo>,
+    #[serde(default)]
+    pub ai_rewrite: Option<crate::ai::AiQueryRewriteInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

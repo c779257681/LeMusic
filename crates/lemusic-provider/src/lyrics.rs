@@ -12,6 +12,29 @@ enum Source {
     LrcLib,
 }
 
+impl Source {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NetEase => "NetEase",
+            Self::QQ => "QQ",
+            Self::Kugou => "Kugou",
+            Self::LrcLib => "LrcLib",
+        }
+    }
+}
+
+/// Candidate lyric item with metadata & full content, used when AI verifies ambiguous matches.
+#[derive(Debug, Clone)]
+pub struct LyricCandidateMatch {
+    pub source: &'static str,
+    pub title: String,
+    pub artist: String,
+    pub duration_sec: u64,
+    pub rule_score: u8,
+    pub is_synced: bool,
+    pub content: String,
+}
+
 struct Candidate {
     source: Source,
     title: String,
@@ -413,6 +436,98 @@ pub async fn fetch_public_lyrics(
     ms: u64,
 ) -> DomainResult<Option<String>> {
     Ok(match_lyrics(client, title, artist, title, ms).await)
+}
+
+/// Search across all 4 lyric providers and download up to 5 top candidates (including relaxed fuzzy
+/// candidates when strict equality matching yields no hits) for AI verification.
+pub async fn search_lyric_candidates(
+    client: &Client,
+    title: &str,
+    artist: &str,
+    original: &str,
+    ms: u64,
+) -> Vec<LyricCandidateMatch> {
+    let title = title.trim();
+    if title.is_empty() {
+        return vec![];
+    }
+    let artist = match artist.trim() {
+        "未知歌手" => "",
+        s => s,
+    };
+    let query = Query {
+        title,
+        artist,
+        original,
+        seconds: ms / 1000,
+    };
+    let full = format!("{title} {artist}");
+    let keywords = full.trim();
+    let query = &query;
+
+    let fetch_source = |source: Source| async move {
+        tokio::time::timeout(Duration::from_secs(6), async move {
+            let mut rows = search(client, source, keywords, ms).await;
+            if rows.is_empty() && !artist.is_empty() {
+                rows = search(client, source, title, ms).await;
+            }
+            let target_norm = base_title(title);
+            let mut scored: Vec<(u8, Candidate)> = rows
+                .into_iter()
+                .filter_map(|c| {
+                    if let Some(s) = query.score(&c) {
+                        return Some((s, c));
+                    }
+                    // Relaxed candidate for AI disambiguation (e.g. translated title / alias artist / version mismatch)
+                    let c_norm = base_title(&c.title);
+                    let title_overlap = !target_norm.is_empty()
+                        && (c_norm.contains(&target_norm) || target_norm.contains(&c_norm));
+                    let dur_ok = query.seconds == 0
+                        || c.seconds == 0
+                        || query.seconds.abs_diff(c.seconds) <= 60;
+                    if title_overlap && dur_ok {
+                        Some((55, c))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+            let mut out = Vec::new();
+            for (rule_score, cand) in scored.into_iter().take(2) {
+                if let Some(content) = download(client, &cand).await {
+                    let is_synced = timed(&content);
+                    out.push(LyricCandidateMatch {
+                        source: cand.source.label(),
+                        title: cand.title,
+                        artist: cand.artist,
+                        duration_sec: cand.seconds,
+                        rule_score,
+                        is_synced,
+                        content,
+                    });
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default()
+    };
+
+    let (a, b, c, d) = tokio::join!(
+        fetch_source(Source::NetEase),
+        fetch_source(Source::QQ),
+        fetch_source(Source::Kugou),
+        fetch_source(Source::LrcLib)
+    );
+    let mut all: Vec<LyricCandidateMatch> = [a, b, c, d].into_iter().flatten().collect();
+    all.sort_by(|x, y| {
+        y.rule_score
+            .cmp(&x.rule_score)
+            .then_with(|| y.is_synced.cmp(&x.is_synced))
+    });
+    all.truncate(5);
+    all
 }
 
 pub(crate) fn captions(data: &Value, start: u64, end: u64) -> Option<String> {

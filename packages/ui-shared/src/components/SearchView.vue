@@ -23,6 +23,7 @@ import {
   RefreshCw,
   Disc3,
   FolderHeart,
+  Sparkles,
 } from "lucide-vue-next";
 import { getShell, useAppStore } from "@lemusic/app-state";
 import type {
@@ -437,6 +438,29 @@ function toggleAlts(id: string) {
           >
             仅本地曲库
           </button>
+        </div>
+      </div>
+
+      <!-- AI Natural-Language Query Rewrite Banner -->
+      <div
+        v-if="store.searchAiRewrite && !isDirectResource"
+        class="p-3 rounded-2xl bg-[var(--lm-accent-soft)] border border-[var(--lm-accent)]/30 flex flex-wrap items-center justify-between gap-2 text-xs"
+      >
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <Sparkles class="w-4 h-4 text-[var(--lm-accent)] shrink-0" />
+          <span class="font-semibold text-[var(--lm-text)]">
+            AI 语义理解：已按「{{ store.searchAiRewrite.effective_query }}」检索
+          </span>
+          <span v-if="store.searchAiRewrite.reason" class="text-[var(--lm-text-secondary)]">
+            · {{ store.searchAiRewrite.reason }}
+          </span>
+          <span
+            v-for="tag in store.searchAiRewrite.tags"
+            :key="tag"
+            class="px-2 py-0.5 rounded-full bg-[var(--lm-main-bg)]/80 text-[var(--lm-accent)] text-[10px] font-medium"
+          >
+            #{{ tag }}
+          </span>
         </div>
       </div>
 

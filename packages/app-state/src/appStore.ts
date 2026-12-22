@@ -2,6 +2,7 @@ import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import {
   AuthRequiredError,
+  type AiQueryRewriteInfo,
   type AppCommand,
   type AppSettings,
   type ArtistCard,
@@ -45,7 +46,8 @@ export type MainView =
   | "playlist"
   | "recent"
   | "import"
-  | "settings";
+  | "settings"
+  | "admin";
 
 export interface ToastItem {
   id: number;
@@ -145,6 +147,9 @@ export const useAppStore = defineStore("app", () => {
     () => serverHealth.value?.auth_mode === "accounts" || Boolean(cloudStatus.value?.connected)
   );
   const isServerAdmin = computed(() => currentUser.value?.role === "admin");
+  const canAccessAdmin = computed(
+    () => !isMultiUserMode.value || isServerAdmin.value
+  );
   const playerMode = ref<PlayerMode>("native");
   const lanServerStatus = ref<LanServerStatus | null>(null);
 
@@ -198,6 +203,7 @@ export const useAppStore = defineStore("app", () => {
   const searchLocalMatches = ref<SearchResultItem[]>([]);
   const searchArtistCard = ref<ArtistCard | null>(null);
   const searchDegrade = ref<SearchDegradeInfo | null>(null);
+  const searchAiRewrite = ref<AiQueryRewriteInfo | null>(null);
   const searchError = ref<string | null>(null);
   const searchResults = ref<Track[]>([]);
   const searchSuggestions = ref<SearchSuggestion[]>([]);
@@ -653,6 +659,7 @@ export const useAppStore = defineStore("app", () => {
       searchHasMore.value = resp.has_more;
       searchTotalEstimate.value = resp.total_estimate;
       searchDegrade.value = resp.degrade;
+      searchAiRewrite.value = resp.ai_rewrite ?? null;
 
       if (append) {
         const existingKeys = new Set(searchItems.value.map((i) => i.track.id));
@@ -1228,6 +1235,7 @@ export const useAppStore = defineStore("app", () => {
     currentUser,
     isMultiUserMode,
     isServerAdmin,
+    canAccessAdmin,
     needsAccessLogin,
     playerMode,
     lanServerStatus,
@@ -1260,6 +1268,7 @@ export const useAppStore = defineStore("app", () => {
     searchLocalMatches,
     searchArtistCard,
     searchDegrade,
+    searchAiRewrite,
     searchError,
     searchResults,
     searchSuggestions,

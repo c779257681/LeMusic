@@ -327,6 +327,7 @@ export interface SearchResponse {
   external_platform: string | null;
   suggest_expand_all_zones: boolean;
   degrade: SearchDegradeInfo | null;
+  ai_rewrite?: AiQueryRewriteInfo | null;
 }
 
 export interface ResolveSourceRequest {
@@ -438,6 +439,175 @@ export interface ServerHealth {
   setup_requires_password?: boolean;
   registration_mode?: "invite_only" | "open" | "closed" | string;
   current_user?: UserProfile | null;
+  ai_enabled?: boolean;
+  site_notice?: string | null;
+}
+
+// ---- AI Assistance & Admin Console Models ----
+
+export type AiTaskKind =
+  | "title_parse"
+  | "match_rerank"
+  | "lyrics_verify"
+  | "query_rewrite"
+  | "tag_extract";
+
+export interface AiProviderConfig {
+  id: string;
+  name: string;
+  preset: string;
+  base_url: string;
+  default_model: string;
+  timeout_secs: number;
+  enabled: boolean;
+  api_key_masked: string;
+  has_api_key: boolean;
+  api_key_source: "env" | "db" | "none" | string;
+  env_var_name: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AiProviderUpsert {
+  id?: string | null;
+  name: string;
+  preset?: string;
+  base_url: string;
+  api_key?: string | null;
+  clear_api_key?: boolean;
+  default_model: string;
+  timeout_secs?: number;
+  enabled?: boolean;
+  env_var_name?: string | null;
+}
+
+export interface AiProviderTestRequest {
+  provider_id?: string | null;
+  base_url?: string | null;
+  api_key?: string | null;
+  model?: string | null;
+  timeout_secs?: number | null;
+  env_var_name?: string | null;
+}
+
+export interface AiTestResult {
+  ok: boolean;
+  latency_ms: number;
+  model: string;
+  reply_preview: string;
+  error: string | null;
+}
+
+export interface AiTaskRouteConfig {
+  task: AiTaskKind;
+  enabled: boolean;
+  provider_id: string | null;
+  model_override: string | null;
+  temperature: number;
+  timeout_secs: number | null;
+  confidence_threshold: number;
+  score_gap_threshold: number;
+  custom_prompt: string | null;
+  default_prompt: string;
+}
+
+export interface AiTaskRoutePatch {
+  enabled: boolean;
+  provider_id: string | null;
+  model_override: string | null;
+  temperature: number;
+  timeout_secs: number | null;
+  confidence_threshold: number;
+  score_gap_threshold: number;
+  custom_prompt: string | null;
+}
+
+export interface AiGlobalConfig {
+  enabled: boolean;
+  daily_limit: number;
+  max_concurrency: number;
+  circuit_breaker_threshold: number;
+  circuit_breaker_cooldown_secs: number;
+  cache_ttl_hours: number;
+  allow_member_ai_assist: boolean;
+}
+
+export interface AiUsageStats {
+  today_calls: number;
+  today_success: number;
+  today_failed: number;
+  today_cache_hits: number;
+  today_prompt_tokens: number;
+  today_completion_tokens: number;
+  total_cache_entries: number;
+  cache_hit_rate: number;
+  circuit_open: boolean;
+  circuit_open_until: number | null;
+  consecutive_failures: number;
+  daily_limit: number;
+}
+
+export interface AiCallLogEntry {
+  id: number;
+  task: AiTaskKind;
+  provider_name: string;
+  model: string;
+  status: string;
+  latency_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  input_preview: string;
+  output_preview: string;
+  error_message: string | null;
+  created_at: number;
+}
+
+export interface AiAdminOverview {
+  config: AiGlobalConfig;
+  providers: AiProviderConfig[];
+  routes: AiTaskRouteConfig[];
+  stats: AiUsageStats;
+}
+
+export interface AiPlaygroundRequest {
+  task: AiTaskKind;
+  input: string;
+  uploader?: string | null;
+  extra?: string | null;
+}
+
+export interface AiPlaygroundResponse {
+  ok: boolean;
+  latency_ms: number;
+  cached: boolean;
+  result_json: unknown;
+  error: string | null;
+}
+
+export interface AiQueryRewriteInfo {
+  original_query: string;
+  effective_query: string;
+  artist_hint: string | null;
+  song_hint: string | null;
+  tags: string[];
+  reason: string;
+}
+
+export interface AdminSystemConfig {
+  registration_mode: "invite_only" | "open" | "closed" | string;
+  site_notice: string;
+  ai_enabled: boolean;
+  allow_member_ai_assist: boolean;
+  server_version: string;
+  auth_mode: string;
+  user_count: number;
+}
+
+export interface AdminSystemConfigPatch {
+  registration_mode?: string;
+  site_notice?: string;
+  ai_enabled?: boolean;
+  allow_member_ai_assist?: boolean;
 }
 
 export interface LanServerStatus {

@@ -3,8 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use lemusic_ai::AiService;
 use lemusic_core::LeMusicCore;
-use lemusic_domain::{DomainError, DomainResult};
+use lemusic_domain::{
+    AdminSystemConfig, AdminSystemConfigPatch, DomainError, DomainResult, UserRole,
+};
 use lemusic_platform_server::{create_user_server_adapters, load_or_create_server_master_key};
 use parking_lot::Mutex;
 
@@ -26,6 +29,15 @@ impl RegistrationMode {
         }
     }
 
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "invite_only" => Some(Self::InviteOnly),
+            "open" => Some(Self::Open),
+            "closed" => Some(Self::Closed),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::InviteOnly => "invite_only",
@@ -38,14 +50,16 @@ impl RegistrationMode {
 /// Multi-user server runtime:
 /// - Isolated per-user SQLite DB (`<root>/users/<user_id>/lemusic.db`) & encrypted Bilibili secrets
 /// - Globally shared audio disk cache (`<root>/cache/`) to deduplicate bandwidth & storage across accounts
-/// - Persistent account store (`<root>/accounts.db`)
+/// - Persistent account & system settings store (`<root>/accounts.db`)
+/// - Globally shared AI service (`<root>/ai.db`) with AES-256-GCM encrypted API keys
 pub struct MultiUserRuntime {
     root_data_dir: PathBuf,
     shared_cache_dir: PathBuf,
     master_key_override: Option<String>,
     master_key_bytes: [u8; 32],
     accounts: Arc<AccountStore>,
-    registration_mode: RegistrationMode,
+    ai: Arc<AiService>,
+    default_registration_mode: RegistrationMode,
     cores: Mutex<HashMap<String, Arc<LeMusicCore>>>,
 }
 
@@ -64,6 +78,7 @@ impl MultiUserRuntime {
         let master_key_bytes =
             load_or_create_server_master_key(&root_data_dir, master_key_override.as_deref())?;
         let accounts = Arc::new(AccountStore::open(&root_data_dir.join("accounts.db"))?);
+        let ai = AiService::open(&root_data_dir.join("ai.db"), master_key_bytes)?;
 
         Ok(Arc::new(Self {
             root_data_dir,
@@ -71,7 +86,8 @@ impl MultiUserRuntime {
             master_key_override,
             master_key_bytes,
             accounts,
-            registration_mode,
+            ai,
+            default_registration_mode: registration_mode,
             cores: Mutex::new(HashMap::new()),
         }))
     }
@@ -80,12 +96,80 @@ impl MultiUserRuntime {
         &self.accounts
     }
 
+    pub fn ai(&self) -> &Arc<AiService> {
+        &self.ai
+    }
+
     pub fn master_key_bytes(&self) -> [u8; 32] {
         self.master_key_bytes
     }
 
     pub fn registration_mode(&self) -> RegistrationMode {
-        self.registration_mode
+        self.accounts
+            .get_system_setting("registration_mode")
+            .ok()
+            .flatten()
+            .and_then(|s| RegistrationMode::parse_strict(&s))
+            .unwrap_or(self.default_registration_mode)
+    }
+
+    pub fn set_registration_mode(&self, mode: RegistrationMode) -> DomainResult<()> {
+        self.accounts
+            .set_system_setting("registration_mode", mode.as_str())
+    }
+
+    pub fn site_notice(&self) -> String {
+        self.accounts
+            .get_system_setting("site_notice")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn set_site_notice(&self, notice: &str) -> DomainResult<()> {
+        let trimmed: String = notice.trim().chars().take(500).collect();
+        self.accounts.set_system_setting("site_notice", &trimmed)
+    }
+
+    pub fn get_system_config(&self) -> DomainResult<AdminSystemConfig> {
+        let ai_cfg = self.ai.get_global_config().unwrap_or_default();
+        Ok(AdminSystemConfig {
+            registration_mode: self.registration_mode().as_str().to_string(),
+            site_notice: self.site_notice(),
+            ai_enabled: ai_cfg.enabled,
+            allow_member_ai_assist: ai_cfg.allow_member_ai_assist,
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            auth_mode: "accounts".to_string(),
+            user_count: self.accounts.count_users().unwrap_or(0),
+        })
+    }
+
+    pub fn patch_system_config(
+        &self,
+        patch: AdminSystemConfigPatch,
+    ) -> DomainResult<AdminSystemConfig> {
+        if let Some(ref mode_str) = patch.registration_mode {
+            let Some(mode) = RegistrationMode::parse_strict(mode_str) else {
+                return Err(DomainError::InvalidInput(
+                    "注册策略仅支持 invite_only / open / closed".into(),
+                ));
+            };
+            self.set_registration_mode(mode)?;
+        }
+        if let Some(ref notice) = patch.site_notice {
+            self.set_site_notice(notice)?;
+        }
+        if patch.ai_enabled.is_some() || patch.allow_member_ai_assist.is_some() {
+            let mut ai_cfg = self.ai.get_global_config()?;
+            if let Some(en) = patch.ai_enabled {
+                ai_cfg.enabled = en;
+            }
+            if let Some(allow) = patch.allow_member_ai_assist {
+                ai_cfg.allow_member_ai_assist = allow;
+            }
+            self.ai.update_global_config(ai_cfg)?;
+        }
+        self.get_system_config()
     }
 
     pub fn shared_cache_dir(&self) -> &Path {
@@ -143,13 +227,20 @@ impl MultiUserRuntime {
             return Ok(existing);
         }
 
+        let is_admin = self
+            .accounts
+            .get_user_by_id(user_id)
+            .ok()
+            .flatten()
+            .is_some_and(|u| u.profile.role == UserRole::Admin);
+
         let adapters = create_user_server_adapters(
             &self.root_data_dir,
             user_id,
             &self.shared_cache_dir,
             self.master_key_override.as_deref(),
         )?;
-        let core = LeMusicCore::new(adapters)?;
+        let core = LeMusicCore::new_with_ai(adapters, Some(Arc::clone(&self.ai)), is_admin)?;
 
         // Check race: if another request initialized this user concurrently, reuse it
         let mut guard = self.cores.lock();
@@ -161,6 +252,12 @@ impl MultiUserRuntime {
         }
         guard.insert(user_id.to_string(), Arc::clone(&core));
         Ok(core)
+    }
+
+    pub fn update_core_admin_flag(&self, user_id: &str, is_admin: bool) {
+        if let Some(core) = self.cores.lock().get(user_id) {
+            core.set_is_admin_user(is_admin);
+        }
     }
 
     pub fn evict_core(&self, user_id: &str) {

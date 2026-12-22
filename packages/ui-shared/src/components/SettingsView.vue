@@ -351,6 +351,32 @@ async function toggleLanServer() {
   <div v-if="localSettings" class="space-y-6 max-w-4xl">
     <h2 class="text-lg md:text-xl font-bold text-[var(--lm-text)]">账号、音质与系统设置</h2>
 
+    <!-- Admin Quick Entry Banner -> /admin Console -->
+    <div
+      v-if="store.canAccessAdmin"
+      class="p-4 rounded-2xl bg-[var(--lm-surface)] border border-[var(--lm-accent)]/40 flex flex-wrap items-center justify-between gap-4"
+    >
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-11 h-11 rounded-full bg-[var(--lm-accent-soft)] text-[var(--lm-accent)] flex items-center justify-center shrink-0">
+          <ShieldCheck class="w-5 h-5" />
+        </div>
+        <div class="min-w-0">
+          <div class="text-sm font-bold text-[var(--lm-text)]">
+            {{ store.isMultiUserMode ? "管理员控制台（AI 模型、任务路由与系统配置）" : "AI 模型与智能辅助配置" }}
+          </div>
+          <div class="text-xs text-[var(--lm-text-secondary)] mt-0.5">
+            配置 DeepSeek / OpenAI / Ollama API Key（AES-256-GCM 加密存储）、5 大任务路由阈值、用量限额与调用日志
+          </div>
+        </div>
+      </div>
+      <button
+        @click="store.activeView = 'admin'"
+        class="px-4 py-1.5 rounded-full bg-[var(--lm-accent)] hover:bg-[var(--lm-accent-hover)] text-white text-xs font-semibold cursor-pointer shrink-0"
+      >
+        进入管理控制台
+      </button>
+    </div>
+
     <!-- Desktop-Only: Connect to Cloud Account Banner (when currently in local offline mode) -->
     <div
       v-if="shell.capabilities.supportsCloudSync && !store.cloudStatus?.connected"

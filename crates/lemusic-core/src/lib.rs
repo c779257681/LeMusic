@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Local, Timelike, Utc};
+use lemusic_ai::{AiMatchRerankInput, AiService, AiTagExtractInput, MatchRerankCandidate};
 use lemusic_audio::{decode_audio_bytes, AudioEngine, DecodedAudio};
 use lemusic_domain::{
     AnalysisStatus, AppCommand, AppSettings, AudioDeviceInfo, AuthState, BiliCredentials,
@@ -117,10 +118,21 @@ pub struct LeMusicCore {
     play_event_hook: Mutex<Option<Arc<dyn Fn(PlaybackReport) + Send + Sync>>>,
     import_pause_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
     search_caches: SearchCaches,
+    ai: RwLock<Option<Arc<AiService>>>,
+    is_admin_user: AtomicBool,
 }
 
 impl LeMusicCore {
     pub fn new(adapters: PlatformAdapters) -> DomainResult<Arc<Self>> {
+        let local_ai = AiService::open_in_dir(&adapters.paths.data_dir(), None).ok();
+        Self::new_with_ai(adapters, local_ai, true)
+    }
+
+    pub fn new_with_ai(
+        adapters: PlatformAdapters,
+        ai: Option<Arc<AiService>>,
+        is_admin_user: bool,
+    ) -> DomainResult<Arc<Self>> {
         let storage = Arc::new(Storage::open(
             &adapters.paths.db_path(),
             &adapters.paths.cache_dir(),
@@ -150,9 +162,36 @@ impl LeMusicCore {
             play_event_hook: Mutex::new(None),
             import_pause_flags: Mutex::new(HashMap::new()),
             search_caches: SearchCaches::default(),
+            ai: RwLock::new(ai),
+            is_admin_user: AtomicBool::new(is_admin_user),
         });
 
         Ok(core)
+    }
+
+    pub fn ai_service(&self) -> Option<Arc<AiService>> {
+        self.ai.read().clone()
+    }
+
+    pub fn set_ai_service(&self, ai: Option<Arc<AiService>>) {
+        *self.ai.write() = ai;
+    }
+
+    pub fn set_is_admin_user(&self, is_admin: bool) {
+        self.is_admin_user.store(is_admin, Ordering::Relaxed);
+    }
+
+    /// Returns the shared AI service only if global AI is enabled and permitted for this user.
+    pub(crate) fn active_ai(&self) -> Option<Arc<AiService>> {
+        let ai = self.ai.read().clone()?;
+        let cfg = ai.get_global_config().ok()?;
+        if !cfg.enabled {
+            return None;
+        }
+        if !self.is_admin_user.load(Ordering::Relaxed) && !cfg.allow_member_ai_assist {
+            return None;
+        }
+        Some(ai)
     }
 
     /// Start background loops using the current Tokio runtime handle
@@ -1812,9 +1851,12 @@ impl LeMusicCore {
             let recognizer = Arc::clone(&core.recognizer);
             let source_id = track.source_id.clone();
             let origin_title = track.origin_title.clone();
+            let origin_title_ai = origin_title.clone();
+            let uploader_ai = uploader.clone();
+            let desc_ai = desc.clone();
             let total_dur = track.total_dur_ms;
 
-            let result = match tokio::task::spawn_blocking(move || {
+            let mut result = match tokio::task::spawn_blocking(move || {
                 recognizer.recognize(
                     &source_id,
                     &origin_title,
@@ -1832,7 +1874,73 @@ impl LeMusicCore {
                 Err(_) => return,
             };
 
+            // AI Task 1 (title_parse): Rules first, AI fallback when title/artist confidence is low
+            if !track.is_user_edited {
+                if let Some(ai) = core.active_ai() {
+                    let known_artists = core.storage.list_known_artists().unwrap_or_default();
+                    let rule_parsed = lemusic_search::parse_bili_title(
+                        &origin_title_ai,
+                        &uploader_ai,
+                        &lemusic_search::TitleParseContext {
+                            target_artist: None,
+                            target_song: None,
+                            known_artists: Some(&known_artists),
+                        },
+                    );
+                    let mut rule_conf: f32 = match rule_parsed.confidence {
+                        lemusic_domain::TitleConfidence::CatalogVerified => 0.98,
+                        lemusic_domain::TitleConfidence::ParsedHigh => 0.90,
+                        lemusic_domain::TitleConfidence::ParsedLow => 0.55,
+                        lemusic_domain::TitleConfidence::RawFallback => 0.25,
+                    };
+                    if !rule_parsed.artist_reliable || result.cleaned_artist == "未知歌手" {
+                        rule_conf = rule_conf.min(0.45);
+                    }
+                    if let Some(ai_meta) = ai
+                        .parse_title(&origin_title_ai, &uploader_ai, &desc_ai, rule_conf, false)
+                        .await
+                    {
+                        if !ai_meta.title.is_empty() {
+                            result.cleaned_title = ai_meta.title;
+                        }
+                        if !ai_meta.artist.is_empty() {
+                            result.cleaned_artist = ai_meta.artist;
+                        }
+                        if result.album.is_none() && ai_meta.album.is_some() {
+                            result.album = ai_meta.album;
+                        }
+                    }
+                }
+            }
+
             if let Ok(Some(updated_track)) = core.storage.apply_recognition(&track_id, &result) {
+                // AI Task 5 (tag_extract): Enrich recommender semantic tags when rule tags are sparse
+                if let Some(ai) = core.active_ai() {
+                    let rule_tag_cnt = lemusic_recommender::count_rule_tags(
+                        &origin_title_ai,
+                        &desc_ai,
+                        updated_track.lyric_content.as_deref(),
+                    );
+                    let tag_input = AiTagExtractInput {
+                        title: updated_track.title.clone(),
+                        artist: updated_track.artist.clone(),
+                        origin_title: origin_title_ai.clone(),
+                        description_snippet: desc_ai.chars().take(300).collect(),
+                        lyric_snippet: updated_track
+                            .lyric_content
+                            .as_deref()
+                            .unwrap_or("")
+                            .chars()
+                            .take(400)
+                            .collect(),
+                        allowed_tags: lemusic_recommender::canonical_tag_names(),
+                    };
+                    if let Some(ai_tags) = ai.extract_tags(&tag_input, rule_tag_cnt, false).await {
+                        let pairs: Vec<(String, f32)> =
+                            ai_tags.tags.into_iter().map(|t| (t.tag, t.weight)).collect();
+                        let _ = lemusic_recommender::save_ai_tags(&core.storage, &track_id, &pairs);
+                    }
+                }
                 let auto_trim = core.settings.read().auto_trim_enabled;
                 let is_current = {
                     let mut pb = core.playback.lock();
@@ -1979,7 +2087,7 @@ impl LeMusicCore {
                     }
                 };
                 let Some(result) = result else { break };
-                let (status, score, candidates) = match result {
+                let (mut status, mut score, mut candidates) = match result {
                     Ok(found) => {
                         errors = 0;
                         found
@@ -1993,6 +2101,71 @@ impl LeMusicCore {
                         (ImportMatchStatus::SearchError, 0.0, vec![])
                     }
                 };
+
+                // AI Task 2 (match_rerank): Rerank Top-5 candidates when rule confidence is low or Top1/Top2 are close
+                if candidates.len() >= 2 && status != ImportMatchStatus::SearchError {
+                    if let Some(ai) = core.active_ai() {
+                        let score_gap =
+                            (candidates[0].match_score - candidates[1].match_score).max(0.0);
+                        let rerank_in = AiMatchRerankInput {
+                            target_title: item.raw_title.clone(),
+                            target_artist: item.raw_artist.clone(),
+                            target_album: None,
+                            target_duration_ms: item.raw_duration_ms,
+                            allow_covers: preference.allow_covers,
+                            prefer_official: preference.prefer_official,
+                            candidates: candidates
+                                .iter()
+                                .map(|c| MatchRerankCandidate {
+                                    bvid: c.bvid.clone(),
+                                    title: c.title.clone(),
+                                    uploader: c.uploader.clone(),
+                                    duration_ms: c.duration_ms,
+                                    play_count: c.play_count,
+                                    rule_score: c.match_score,
+                                    is_music_zone: lemusic_provider::is_bili_music_tid(c.tid),
+                                })
+                                .collect(),
+                        };
+                        if let Some(rr) = ai
+                            .rerank_match(&rerank_in, score, score_gap, false)
+                            .await
+                        {
+                            if !rr.ordered_bvids.is_empty() {
+                                let mut reordered = Vec::with_capacity(candidates.len());
+                                for bv in &rr.ordered_bvids {
+                                    if let Some(pos) = candidates.iter().position(|c| &c.bvid == bv) {
+                                        reordered.push(candidates.remove(pos));
+                                    }
+                                }
+                                reordered.extend(candidates);
+                                candidates = reordered;
+                            }
+                            if let Some(top) = candidates.first_mut() {
+                                if !rr.reason.is_empty() {
+                                    if top.score_reason.is_empty() {
+                                        top.score_reason = format!("AI复核: {}", rr.reason);
+                                    } else {
+                                        top.score_reason =
+                                            format!("{} · AI复核: {}", top.score_reason, rr.reason);
+                                    }
+                                }
+                                if rr.is_confident_match && rr.confidence >= 0.82 {
+                                    score = top.match_score.max(preference.auto_accept_score);
+                                    top.match_score = score;
+                                    status = ImportMatchStatus::AutoOk;
+                                } else if !rr.is_confident_match
+                                    && rr.confidence < 0.45
+                                    && status == ImportMatchStatus::AutoOk
+                                {
+                                    status = ImportMatchStatus::Review;
+                                } else {
+                                    score = top.match_score;
+                                }
+                            }
+                        }
+                    }
+                }
                 let best_bvid = candidates.first().map(|c| c.bvid.clone());
 
                 if let Err(e) = core.storage.update_import_item(

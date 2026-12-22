@@ -20,6 +20,7 @@ import {
   FolderHeart,
   User,
   Cloud,
+  ShieldCheck,
 } from "lucide-vue-next";
 import { getShell, useAppStore } from "@lemusic/app-state";
 import {
@@ -169,6 +170,19 @@ function toggleTheme() {
             >
               <HardDrive class="w-4 h-4" />
               <span>本地和缓存</span>
+            </button>
+            <button
+              v-if="store.canAccessAdmin"
+              @click="store.activeView = 'admin'"
+              class="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 transition-colors cursor-pointer"
+              :class="
+                store.activeView === 'admin'
+                  ? 'bg-[var(--lm-accent)] text-white font-semibold shadow-sm'
+                  : 'text-[var(--lm-text)] hover:bg-[var(--lm-surface-hover)]'
+              "
+            >
+              <ShieldCheck class="w-4 h-4" :class="store.activeView === 'admin' ? '' : 'text-[var(--lm-accent)]'" />
+              <span>{{ store.isMultiUserMode ? "管理控制台" : "AI 模型管理" }}</span>
             </button>
           </div>
 

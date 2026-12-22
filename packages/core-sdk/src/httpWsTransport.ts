@@ -1,6 +1,20 @@
 import type { HostKind, ShellAdapter, ShellCapabilities } from "./capabilities";
 import { AuthRequiredError, type CoreTransport, type UnlistenFn } from "./transport";
 import type {
+  AdminSystemConfig,
+  AdminSystemConfigPatch,
+  AiAdminOverview,
+  AiCallLogEntry,
+  AiGlobalConfig,
+  AiPlaygroundRequest,
+  AiPlaygroundResponse,
+  AiProviderConfig,
+  AiProviderTestRequest,
+  AiProviderUpsert,
+  AiTaskKind,
+  AiTaskRouteConfig,
+  AiTaskRoutePatch,
+  AiTestResult,
   AppCommand,
   AppSettings,
   AudioDeviceInfo,
@@ -224,6 +238,93 @@ export class HttpWsTransport implements CoreTransport {
   async adminRevokeInvite(code: string): Promise<void> {
     await this.request(`/api/v1/admin/invites/${encodeURIComponent(code)}`, {
       method: "DELETE",
+    });
+  }
+
+  adminAiGetOverview(): Promise<AiAdminOverview> {
+    return this.request<AiAdminOverview>("/api/v1/admin/ai/overview");
+  }
+
+  adminAiUpdateConfig(config: AiGlobalConfig): Promise<AiGlobalConfig> {
+    return this.request<AiGlobalConfig>("/api/v1/admin/ai/config", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+  }
+
+  adminAiUpsertProvider(provider: AiProviderUpsert): Promise<AiProviderConfig> {
+    if (provider.id) {
+      return this.request<AiProviderConfig>(
+        `/api/v1/admin/ai/providers/${encodeURIComponent(provider.id)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify(provider),
+        }
+      );
+    }
+    return this.request<AiProviderConfig>("/api/v1/admin/ai/providers", {
+      method: "POST",
+      body: JSON.stringify(provider),
+    });
+  }
+
+  async adminAiDeleteProvider(id: string): Promise<void> {
+    await this.request(`/api/v1/admin/ai/providers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  adminAiTestProvider(req: AiProviderTestRequest): Promise<AiTestResult> {
+    return this.request<AiTestResult>("/api/v1/admin/ai/providers/test", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  adminAiUpdateRoute(task: AiTaskKind, patch: AiTaskRoutePatch): Promise<AiTaskRouteConfig> {
+    return this.request<AiTaskRouteConfig>(
+      `/api/v1/admin/ai/routes/${encodeURIComponent(task)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      }
+    );
+  }
+
+  adminAiListLogs(task?: AiTaskKind | null, limit = 50): Promise<AiCallLogEntry[]> {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (task) qs.set("task", task);
+    return this.request<AiCallLogEntry[]>(`/api/v1/admin/ai/logs?${qs.toString()}`);
+  }
+
+  adminAiClearCache(task?: AiTaskKind | null): Promise<{ cleared: number }> {
+    return this.request<{ cleared: number }>("/api/v1/admin/ai/cache/clear", {
+      method: "POST",
+      body: JSON.stringify({ task: task ?? null }),
+    });
+  }
+
+  async adminAiResetCircuitBreaker(): Promise<void> {
+    await this.request("/api/v1/admin/ai/circuit-breaker/reset", {
+      method: "POST",
+    });
+  }
+
+  adminAiPlayground(req: AiPlaygroundRequest): Promise<AiPlaygroundResponse> {
+    return this.request<AiPlaygroundResponse>("/api/v1/admin/ai/playground", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  adminGetSystemConfig(): Promise<AdminSystemConfig> {
+    return this.request<AdminSystemConfig>("/api/v1/admin/system");
+  }
+
+  adminUpdateSystemConfig(patch: AdminSystemConfigPatch): Promise<AdminSystemConfig> {
+    return this.request<AdminSystemConfig>("/api/v1/admin/system", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
     });
   }
 

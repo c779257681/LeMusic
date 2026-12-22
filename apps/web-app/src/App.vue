@@ -22,6 +22,7 @@ import {
   Library,
   MonitorSpeaker,
   Smartphone,
+  ShieldCheck,
 } from "lucide-vue-next";
 import { getShell, useAppStore } from "@lemusic/app-state";
 import {
@@ -218,6 +219,20 @@ function toggleOutputMode() {
               <HardDrive class="w-4 h-4 shrink-0" />
               <span class="hidden lg:inline">设置与缓存</span>
             </button>
+            <button
+              v-if="store.canAccessAdmin"
+              @click="store.activeView = 'admin'"
+              class="w-full px-2 lg:px-3 py-2 rounded-lg flex items-center justify-center lg:justify-start gap-2.5 transition-colors cursor-pointer"
+              :class="
+                store.activeView === 'admin'
+                  ? 'bg-[var(--lm-accent)] text-white font-semibold shadow-sm'
+                  : 'text-[var(--lm-text)] hover:bg-[var(--lm-surface-hover)]'
+              "
+              title="管理员控制台与 AI 配置"
+            >
+              <ShieldCheck class="w-4 h-4 shrink-0" :class="store.activeView === 'admin' ? '' : 'text-[var(--lm-accent)]'" />
+              <span class="hidden lg:inline">{{ store.isMultiUserMode ? "管理控制台" : "AI 模型管理" }}</span>
+            </button>
           </div>
 
           <div class="hidden lg:block space-y-1">
@@ -395,6 +410,15 @@ function toggleOutputMode() {
           </div>
         </header>
 
+        <!-- Optional Admin Site Notice Banner -->
+        <div
+          v-if="store.serverHealth?.site_notice"
+          class="px-4 md:px-6 py-1.5 text-xs bg-[var(--lm-accent-soft)] text-[var(--lm-text)] border-b border-[var(--lm-accent)]/20 flex items-center gap-2 shrink-0"
+        >
+          <Sparkles class="w-3.5 h-3.5 text-[var(--lm-accent)] shrink-0" />
+          <span class="truncate">{{ store.serverHealth.site_notice }}</span>
+        </div>
+
         <!-- Scrollable Shared Content Canvas -->
         <main class="flex-1 overflow-y-auto px-4 md:px-7 py-4 md:py-6">
           <MainContentViews />
@@ -430,7 +454,7 @@ function toggleOutputMode() {
         @click="store.activeView = 'library'"
         class="h-14 flex flex-col items-center justify-center gap-0.5 text-[11px]"
         :class="
-          ['library', 'playlist', 'recent', 'import', 'settings'].includes(store.activeView)
+          ['library', 'playlist', 'recent', 'import', 'settings', 'admin'].includes(store.activeView)
             ? 'text-[var(--lm-accent)] font-semibold'
             : 'text-[var(--lm-text-secondary)]'
         "

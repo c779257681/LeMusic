@@ -9,9 +9,12 @@ use std::sync::Arc;
 use cloud::{CloudBridge, CloudHttpResponse};
 use lemusic_core::LeMusicCore;
 use lemusic_domain::{
-    AppCommand, AppSettings, AudioDeviceInfo, AuthState, BiliFavFolder, CacheStats,
-    CloudConnectionStatus, CoreEvent, EventSink, ImportJob, ImportJobItem, LanServerStatus,
-    PinSourceRequest, PlaybackReport, PlayerSnapshot, Playlist, PlaylistDetail, PreparedAudioTrack,
+    AdminSystemConfig, AdminSystemConfigPatch, AiAdminOverview, AiCallLogEntry, AiGlobalConfig,
+    AiPlaygroundRequest, AiPlaygroundResponse, AiProviderConfig, AiProviderTestRequest,
+    AiProviderUpsert, AiTaskKind, AiTaskRouteConfig, AiTaskRoutePatch, AiTestResult, AppCommand,
+    AppSettings, AudioDeviceInfo, AuthState, BiliFavFolder, CacheStats, CloudConnectionStatus,
+    CoreEvent, EventSink, ImportJob, ImportJobItem, LanServerStatus, PinSourceRequest,
+    PlaybackReport, PlayerSnapshot, Playlist, PlaylistDetail, PreparedAudioTrack,
     QrLoginPollResult, QrLoginSession, QualityTier, RecommendationFeedbackEntry,
     RecommendationItem, ResolveSourceRequest, ResolveSourceResponse, SearchRequest, SearchResponse,
     SearchSuggestion, ServerHealth, TasteProfileSummary, Track,
@@ -550,6 +553,161 @@ fn apply_synced_settings_local(
         .map_err(map_err)
 }
 
+// ---- Local Desktop Admin & AI Config IPC Commands ----
+
+#[tauri::command]
+fn admin_ai_overview(state: State<'_, AppState>) -> CmdResult<AiAdminOverview> {
+    let ai = state
+        .core
+        .ai_service()
+        .ok_or_else(|| "本地 AI 服务未初始化".to_string())?;
+    ai.get_overview().map_err(map_err)
+}
+
+#[tauri::command]
+fn admin_ai_update_config(
+    state: State<'_, AppState>,
+    config: AiGlobalConfig,
+) -> CmdResult<AiGlobalConfig> {
+    let ai = state
+        .core
+        .ai_service()
+        .ok_or_else(|| "本地 AI 服务未初始化".to_string())?;
+    ai.update_global_config(config).map_err(map_err)
+}
+
+#[tauri::command]
+fn admin_ai_upsert_provider(
+    state: State<'_, AppState>,
+    provider: AiProviderUpsert,
+) -> CmdResult<AiProviderConfig> {
+    let ai = state
+        .core
+        .ai_service()
+        .ok_or_else(|| "本地 AI 服务未初始化".to_string())?;
+    ai.upsert_provider(provider).map_err(map_err)
+}
+
+#[tauri::command]
+fn admin_ai_delete_provider(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let ai = state
+        .core
+        .ai_service()
+        .ok_or_else(|| "本地 AI 服务未初始化".to_string())?;
+    ai.delete_provider(&id).map_err(map_err)
+}
+
+#[tauri::command]
+async fn admin_ai_test_provider(
+    state: State<'_, AppState>,
+    req: AiProviderTestRequest,
+) -> CmdResult<AiTestResult> {
+    let ai = state
+        .core
+        .ai_service()
+        .ok_or_else(|| "本地 AI 服务未初始化".to_string())?;
+    Ok(ai.test_provider(req).await)
+}
+
+#[tauri::command]
+fn admin_ai_update_route(
+    state: State<'_, AppState>,
+    task: AiTaskKind,
+    patch: AiTaskRoutePatch,
+) -> CmdResult<AiTaskRouteConfig> {
+    let ai = state
+        .core
+        .ai_service()
+        .ok_or_else(|| "本地 AI 服务未初始化".to_string())?;
+    ai.update_task_route(task, patch).map_err(map_err)
+}
+
+#[tauri::command]
+fn admin_ai_list_logs(
+    state: State<'_, AppState>,
+    task: Option<AiTaskKind>,
+    limit: Option<usize>,
+) -> CmdResult<Vec<AiCallLogEntry>> {
+    let ai = state
+        .core
+        .ai_service()
+        .ok_or_else(|| "本地 AI 服务未初始化".to_string())?;
+    ai.list_call_logs(task, limit.unwrap_or(50))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn admin_ai_clear_cache(
+    state: State<'_, AppState>,
+    task: Option<AiTaskKind>,
+) -> CmdResult<u64> {
+    let ai = state
+        .core
+        .ai_service()
+        .ok_or_else(|| "本地 AI 服务未初始化".to_string())?;
+    ai.clear_cache(task).map_err(map_err)
+}
+
+#[tauri::command]
+fn admin_ai_reset_circuit_breaker(state: State<'_, AppState>) -> CmdResult<()> {
+    let ai = state
+        .core
+        .ai_service()
+        .ok_or_else(|| "本地 AI 服务未初始化".to_string())?;
+    ai.reset_circuit_breaker();
+    Ok(())
+}
+
+#[tauri::command]
+async fn admin_ai_playground(
+    state: State<'_, AppState>,
+    req: AiPlaygroundRequest,
+) -> CmdResult<AiPlaygroundResponse> {
+    let ai = state
+        .core
+        .ai_service()
+        .ok_or_else(|| "本地 AI 服务未初始化".to_string())?;
+    Ok(ai.playground_run(req).await)
+}
+
+#[tauri::command]
+fn admin_get_system_config(state: State<'_, AppState>) -> CmdResult<AdminSystemConfig> {
+    let ai_cfg = state
+        .core
+        .ai_service()
+        .and_then(|a| a.get_global_config().ok())
+        .unwrap_or_default();
+    Ok(AdminSystemConfig {
+        registration_mode: "closed".into(),
+        site_notice: String::new(),
+        ai_enabled: ai_cfg.enabled,
+        allow_member_ai_assist: ai_cfg.allow_member_ai_assist,
+        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        auth_mode: "none".into(),
+        user_count: 1,
+    })
+}
+
+#[tauri::command]
+fn admin_update_system_config(
+    state: State<'_, AppState>,
+    patch: AdminSystemConfigPatch,
+) -> CmdResult<AdminSystemConfig> {
+    if let Some(ai) = state.core.ai_service() {
+        if patch.ai_enabled.is_some() || patch.allow_member_ai_assist.is_some() {
+            let mut cfg = ai.get_global_config().map_err(map_err)?;
+            if let Some(en) = patch.ai_enabled {
+                cfg.enabled = en;
+            }
+            if let Some(allow) = patch.allow_member_ai_assist {
+                cfg.allow_member_ai_assist = allow;
+            }
+            ai.update_global_config(cfg).map_err(map_err)?;
+        }
+    }
+    admin_get_system_config(state)
+}
+
 fn main() {
     tracing_subscriber::fmt::init();
 
@@ -723,6 +881,18 @@ fn main() {
             cloud_push_bili_credentials,
             cloud_pull_bili_credentials,
             apply_synced_settings_local,
+            admin_ai_overview,
+            admin_ai_update_config,
+            admin_ai_upsert_provider,
+            admin_ai_delete_provider,
+            admin_ai_test_provider,
+            admin_ai_update_route,
+            admin_ai_list_logs,
+            admin_ai_clear_cache,
+            admin_ai_reset_circuit_breaker,
+            admin_ai_playground,
+            admin_get_system_config,
+            admin_update_system_config,
         ])
         .run(tauri::generate_context!())
         .expect("启动 LeMusic 桌面端失败");

@@ -1,4 +1,18 @@
 import type {
+  AdminSystemConfig,
+  AdminSystemConfigPatch,
+  AiAdminOverview,
+  AiCallLogEntry,
+  AiGlobalConfig,
+  AiPlaygroundRequest,
+  AiPlaygroundResponse,
+  AiProviderConfig,
+  AiProviderTestRequest,
+  AiProviderUpsert,
+  AiTaskKind,
+  AiTaskRouteConfig,
+  AiTaskRoutePatch,
+  AiTestResult,
   AppCommand,
   AppSettings,
   AudioDeviceInfo,
@@ -136,6 +150,18 @@ export interface CoreTransport {
     expires_in_hours?: number | null;
   }): Promise<InviteCodeInfo>;
   adminRevokeInvite?(code: string): Promise<void>;
+  adminAiGetOverview?(): Promise<AiAdminOverview>;
+  adminAiUpdateConfig?(config: AiGlobalConfig): Promise<AiGlobalConfig>;
+  adminAiUpsertProvider?(provider: AiProviderUpsert): Promise<AiProviderConfig>;
+  adminAiDeleteProvider?(id: string): Promise<void>;
+  adminAiTestProvider?(req: AiProviderTestRequest): Promise<AiTestResult>;
+  adminAiUpdateRoute?(task: AiTaskKind, patch: AiTaskRoutePatch): Promise<AiTaskRouteConfig>;
+  adminAiListLogs?(task?: AiTaskKind | null, limit?: number): Promise<AiCallLogEntry[]>;
+  adminAiClearCache?(task?: AiTaskKind | null): Promise<{ cleared: number }>;
+  adminAiResetCircuitBreaker?(): Promise<void>;
+  adminAiPlayground?(req: AiPlaygroundRequest): Promise<AiPlaygroundResponse>;
+  adminGetSystemConfig?(): Promise<AdminSystemConfig>;
+  adminUpdateSystemConfig?(patch: AdminSystemConfigPatch): Promise<AdminSystemConfig>;
   getCloudStatus?(): Promise<CloudConnectionStatus>;
   probeCloudServer?(serverUrl: string): Promise<{ normalizedUrl: string; health: ServerHealth }>;
   connectCloudLogin?(
