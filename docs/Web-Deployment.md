@@ -24,7 +24,11 @@ docker compose up -d --build
 ```
 
 - 默认仅绑定 `127.0.0.1:8080`；如需局域网或反向代理访问，设置 `LEMUSIC_BIND=0.0.0.0`。
-- 数据持久化在 Docker Volume `music-data`（容器内 `/data`，包含 `lemusic.db`、加密 B 站凭据 `bili_credentials.enc` 与磁盘音频缓存 `cache/`）。
+- 数据持久化在 Docker Volume `music-data`（容器内 `/data`）：
+  - `accounts.db`：多用户账号（PBKDF2-HMAC-SHA256 密码哈希）、角色与邀请码；
+  - `users/<user_id>/`：每个用户完全隔离的 `lemusic.db`（歌单、我喜欢、播放历史、AI 推荐画像、设置）与 AES-256-GCM 加密的个人音源凭据 `bili_credentials.enc`；
+  - `cache/`：所有用户全局共享的音频 LRU 磁盘缓存（任意用户缓存过的歌曲，其他成员播放时直接秒开复用，节省服务器流量）；
+  - **旧单用户升级无缝迁移**：首次初始化管理员账号时，若检测到旧版 `/data/lemusic.db` 存在，会自动迁移到该管理员的独立目录下。
 - 健康检查地址：`GET /healthz` 或 `GET /api/v1/health`。
 
 ### 环境变量说明
@@ -33,10 +37,12 @@ docker compose up -d --build
 | :--- | :--- | :--- |
 | `HOST` | `127.0.0.1`（容器内 `0.0.0.0`） | 监听地址 |
 | `PORT` | `8080` | 监听端口 |
-| `LEMUSIC_DATA_DIR` | `./lemusic_data`（容器内 `/data`） | SQLite 数据库、加密凭据与音频缓存目录（兼容旧 `DATA_DIR`） |
+| `LEMUSIC_DATA_DIR` | `./lemusic_data`（容器内 `/data`） | 账号库、各用户数据与共享音频缓存目录（兼容旧 `DATA_DIR`） |
 | `LEMUSIC_WEB_DIST` | 自动探测 `apps/web-app/dist` | 网页前端构建产物目录 |
-| `LEMUSIC_ACCESS_PASSWORD` | 空（不鉴权） | 访问口令；设置后所有 `/api/v1/*` 与音频流强制验证 `HttpOnly` Session Cookie |
-| `LEMUSIC_MASTER_KEY` | 自动生成随机密钥文件 | AES-256-GCM 凭据加密主密钥 |
+| `LEMUSIC_AUTH_MODE` | `accounts` | `accounts`（默认，多用户独立账户 + 共享缓存）或 `legacy`（旧单口令模式） |
+| `LEMUSIC_REGISTRATION_MODE` | `invite_only` | `invite_only`（默认，仅邀请码注册/管理员创建）、`open`（自由注册）或 `closed`（仅管理员创建） |
+| `LEMUSIC_ACCESS_PASSWORD` | 空 | 多账户模式下用于保护**首次管理员初始化**（防公网抢注）；`legacy` 模式下作为访问口令 |
+| `LEMUSIC_MASTER_KEY` | 自动生成随机密钥文件 | AES-256-GCM 凭据加密与会话签名主密钥（留空自动生成 `/data/.master.key`） |
 
 ---
 
