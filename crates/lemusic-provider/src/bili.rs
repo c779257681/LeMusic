@@ -41,15 +41,27 @@ fn assert_bili_host(raw_url: &str) -> DomainResult<Url> {
     Ok(url)
 }
 
+#[derive(Debug, Clone)]
+pub struct BiliPagedSearch {
+    pub candidates: Vec<BiliSearchCandidate>,
+    pub total_results: u64,
+    pub total_pages: u32,
+}
+
 pub struct BiliProvider {
     /// Strictly scoped to *.bilibili.com / *.bilivideo.com
     bili_client: Client,
-    /// Completely isolated, zero cookies, used for lyrics / AcoustID / external playlists
+    /// Dedicated no-redirect client for hop-by-hop SSRF-safe shortlink resolution
+    no_redirect_client: Client,
+    /// Completely isolated, zero cookies, used for lyrics / AcoustID / external playlists / suggest
     public_client: Client,
     credentials: RwLock<Option<BiliCredentials>>,
     guest_buvid3: RwLock<Option<String>>,
     wbi_keys: RwLock<Option<WbiKeys>>,
-    rate_gate: Arc<AsyncMutex<Instant>>,
+    interactive_gate: Arc<AsyncMutex<Instant>>,
+    background_gate: Arc<AsyncMutex<Instant>>,
+    last_interactive_at: RwLock<Instant>,
+    interactive_cooldown_until: RwLock<Option<Instant>>,
 }
 
 impl BiliProvider {
@@ -59,8 +71,15 @@ impl BiliProvider {
         default_headers.insert(REFERER, HeaderValue::from_static(BILI_REFERER));
 
         let bili_client = Client::builder()
-            .default_headers(default_headers)
+            .default_headers(default_headers.clone())
             .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| DomainError::Network(e.to_string()))?;
+
+        let no_redirect_client = Client::builder()
+            .default_headers(default_headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
             .build()
             .map_err(|e| DomainError::Network(e.to_string()))?;
 
@@ -72,13 +91,18 @@ impl BiliProvider {
             .build()
             .map_err(|e| DomainError::Network(e.to_string()))?;
 
+        let past = Instant::now() - Duration::from_secs(10);
         Ok(Self {
             bili_client,
+            no_redirect_client,
             public_client,
             credentials: RwLock::new(None),
             guest_buvid3: RwLock::new(None),
             wbi_keys: RwLock::new(None),
-            rate_gate: Arc::new(AsyncMutex::new(Instant::now() - Duration::from_secs(1))),
+            interactive_gate: Arc::new(AsyncMutex::new(past)),
+            background_gate: Arc::new(AsyncMutex::new(past)),
+            last_interactive_at: RwLock::new(past),
+            interactive_cooldown_until: RwLock::new(None),
         })
     }
 
@@ -180,14 +204,50 @@ impl BiliProvider {
             .map(|b3| format!("buvid3={b3}"))
     }
 
-    pub(crate) async fn throttle(&self, min_gap_ms: u64) {
-        let mut last = self.rate_gate.lock().await;
+    /// High-priority throttle for foreground interactive requests (search, resolve, expand).
+    pub(crate) async fn throttle_interactive(&self, min_gap_ms: u64) {
+        *self.last_interactive_at.write() = Instant::now();
+        let mut last = self.interactive_gate.lock().await;
         let elapsed = last.elapsed();
         let target = Duration::from_millis(min_gap_ms);
         if elapsed < target {
             tokio::time::sleep(target - elapsed).await;
         }
         *last = Instant::now();
+    }
+
+    /// Low-priority throttle for background tasks (catalog sync, batch imports).
+    /// Yields automatically whenever interactive traffic was active within the last 2.5 seconds.
+    pub(crate) async fn throttle(&self, min_gap_ms: u64) {
+        let mut last = self.background_gate.lock().await;
+        let since_interactive = self.last_interactive_at.read().elapsed();
+        if since_interactive < Duration::from_millis(2500) {
+            tokio::time::sleep(Duration::from_millis(2500) - since_interactive).await;
+        }
+        let elapsed = last.elapsed();
+        let target = Duration::from_millis(min_gap_ms.max(450));
+        if elapsed < target {
+            tokio::time::sleep(target - elapsed).await;
+        }
+        *last = Instant::now();
+    }
+
+    pub fn interactive_cooldown_remaining_sec(&self) -> Option<u64> {
+        let until = (*self.interactive_cooldown_until.read())?;
+        let now = Instant::now();
+        if until > now {
+            Some((until - now).as_secs().max(1))
+        } else {
+            None
+        }
+    }
+
+    fn note_rate_limited(&self, secs: u64) {
+        let until = Instant::now() + Duration::from_secs(secs);
+        let mut slot = self.interactive_cooldown_until.write();
+        if slot.map(|cur| until > cur).unwrap_or(true) {
+            *slot = Some(until);
+        }
     }
 
     async fn ensure_guest_buvid3(&self) {
@@ -227,6 +287,7 @@ impl BiliProvider {
             .map_err(|e| DomainError::Network(e.to_string()))?;
 
         if matches!(resp.status().as_u16(), 412 | 429) {
+            self.note_rate_limited(30);
             return Err(DomainError::RateLimited {
                 code: -(resp.status().as_u16() as i64),
                 message: "请求过于频繁触发 B 站风控，请稍后再试或扫码登录账号".into(),
@@ -240,6 +301,7 @@ impl BiliProvider {
 
         let code = val.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
         if matches!(code, -412 | -352 | -509 | -429) {
+            self.note_rate_limited(30);
             return Err(DomainError::RateLimited {
                 code,
                 message: val
@@ -302,9 +364,23 @@ impl BiliProvider {
 
     pub(crate) async fn bili_get_wbi(&self, url: &str, params: Vec<(String, String)>) -> DomainResult<Value> {
         let keys = self.ensure_wbi_keys().await?;
-        let signed_qs = keys.sign_query_string(params);
+        let signed_qs = keys.sign_query_string(params.clone());
         let full_url = format!("{url}?{signed_qs}");
-        self.bili_get_json(&full_url, &[]).await
+        match self.bili_get_json(&full_url, &[]).await {
+            Ok(v) => Ok(v),
+            Err(DomainError::Network(ref msg))
+                if (msg.contains("(-403)") || msg.contains("(-400)"))
+                    && Utc::now().timestamp() - keys.fetched_at > 60 =>
+            {
+                // Self-heal rotated WBI keys once
+                *self.wbi_keys.write() = None;
+                let fresh = self.ensure_wbi_keys().await?;
+                let retry_qs = fresh.sign_query_string(params);
+                let retry_url = format!("{url}?{retry_qs}");
+                self.bili_get_json(&retry_url, &[]).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     // ---- Bilibili Authentication (QR Login + User Info) ----
@@ -540,20 +616,44 @@ impl BiliProvider {
 
     // ---- Video Info, Multi-P, Chapters & Comments ----
 
-    pub async fn resolve_short_link(&self, raw: &str) -> DomainResult<String> {
-        if let Some(bvid) = extract_bvid(raw) {
-            return Ok(bvid);
-        }
-        if raw.contains("b23.tv") {
-            let url = assert_bili_host(raw.trim())?;
+    /// Resolve `b23.tv` shortlinks hop-by-hop (max 3 hops) validating EVERY hop against `assert_bili_host`
+    /// to prevent SSRF or off-domain redirect abuse. Returns the final validated Bilibili URL.
+    pub async fn resolve_short_link_url(&self, raw: &str) -> DomainResult<String> {
+        let mut current = lemusic_search::extract_b23_url(raw)
+            .unwrap_or_else(|| raw.trim().to_string());
+        for _ in 0..3 {
+            let parsed = assert_bili_host(&current)?;
             let resp = self
-                .bili_client
-                .get(url)
+                .no_redirect_client
+                .get(parsed.clone())
                 .send()
                 .await
                 .map_err(|e| DomainError::Network(e.to_string()))?;
-            let final_url = resp.url().as_str().to_string();
-            if let Some(bvid) = extract_bvid(&final_url) {
+            if resp.status().is_redirection() {
+                let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                    break;
+                };
+                let next_url = parsed
+                    .join(loc)
+                    .map_err(|e| DomainError::InvalidInput(format!("非法短链重定向: {e}")))?;
+                let next_str = next_url.to_string();
+                assert_bili_host(&next_str)?;
+                current = next_str;
+            } else {
+                break;
+            }
+        }
+        assert_bili_host(&current)?;
+        Ok(current)
+    }
+
+    pub async fn resolve_short_link(&self, raw: &str) -> DomainResult<String> {
+        if let Some(bvid) = lemusic_search::extract_bvid_canonical(raw) {
+            return Ok(bvid);
+        }
+        if raw.contains("b23.tv") {
+            let final_url = self.resolve_short_link_url(raw).await?;
+            if let Some(bvid) = lemusic_search::extract_bvid_canonical(&final_url) {
                 return Ok(bvid);
             }
         }
@@ -563,16 +663,27 @@ impl BiliProvider {
     }
 
     pub async fn get_video_info(&self, bvid: &str) -> DomainResult<BiliVideoInfo> {
+        self.get_video_info_query(&[("bvid".into(), bvid.to_string())], bvid)
+            .await
+    }
+
+    pub async fn get_video_info_by_aid(&self, aid: u64) -> DomainResult<BiliVideoInfo> {
+        self.get_video_info_query(&[("aid".into(), aid.to_string())], &format!("av{aid}"))
+            .await
+    }
+
+    async fn get_video_info_query(
+        &self,
+        query: &[(String, String)],
+        label: &str,
+    ) -> DomainResult<BiliVideoInfo> {
         let val = self
-            .bili_get_json(
-                "https://api.bilibili.com/x/web-interface/view",
-                &[("bvid".into(), bvid.to_string())],
-            )
+            .bili_get_json("https://api.bilibili.com/x/web-interface/view", query)
             .await?;
 
         let d = val
             .get("data")
-            .ok_or_else(|| DomainError::NotFound(format!("未找到视频 {bvid}")))?;
+            .ok_or_else(|| DomainError::NotFound(format!("未找到视频 {label}")))?;
 
         let mut pages = Vec::new();
         if let Some(arr) = d.get("pages").and_then(|p| p.as_array()) {
@@ -590,14 +701,15 @@ impl BiliProvider {
             }
         }
 
-        let tags = self.get_video_tags(bvid).await.unwrap_or_default();
+        let resolved_bvid = d
+            .get("bvid")
+            .and_then(|v| v.as_str())
+            .unwrap_or(label)
+            .to_string();
+        let tags = self.get_video_tags(&resolved_bvid).await.unwrap_or_default();
 
         Ok(BiliVideoInfo {
-            bvid: d
-                .get("bvid")
-                .and_then(|v| v.as_str())
-                .unwrap_or(bvid)
-                .to_string(),
+            bvid: resolved_bvid,
             aid: d.get("aid").and_then(|v| v.as_u64()).unwrap_or(0),
             title: d
                 .get("title")
@@ -915,11 +1027,51 @@ impl BiliProvider {
         order: &str,
         page: u32,
     ) -> DomainResult<Vec<BiliSearchCandidate>> {
+        Ok(self
+            .search_videos_paged_internal(keyword, tid, order, page, false)
+            .await?
+            .candidates)
+    }
+
+    /// Interactive foreground paginated video search returning total_results & total_pages.
+    pub async fn search_videos_paged(
+        &self,
+        keyword: &str,
+        tid: Option<u32>,
+        order: &str,
+        page: u32,
+    ) -> DomainResult<BiliPagedSearch> {
+        self.search_videos_paged_internal(keyword, tid, order, page, true)
+            .await
+    }
+
+    async fn search_videos_paged_internal(
+        &self,
+        keyword: &str,
+        tid: Option<u32>,
+        order: &str,
+        page: u32,
+        interactive: bool,
+    ) -> DomainResult<BiliPagedSearch> {
         let kw = keyword.trim();
         if kw.is_empty() {
-            return Ok(vec![]);
+            return Ok(BiliPagedSearch {
+                candidates: vec![],
+                total_results: 0,
+                total_pages: 0,
+            });
         }
-        self.throttle(350).await;
+        if interactive {
+            if let Some(secs) = self.interactive_cooldown_remaining_sec() {
+                return Err(DomainError::RateLimited {
+                    code: -429,
+                    message: format!("搜索触发平台限流，请在 {secs} 秒后重试或扫码登录"),
+                });
+            }
+            self.throttle_interactive(250).await;
+        } else {
+            self.throttle(450).await;
+        }
         let valid_order = match order {
             "totalrank" | "click" | "pubdate" | "dm" | "stow" | "scores" => order,
             _ => "totalrank",
@@ -938,9 +1090,16 @@ impl BiliProvider {
             .bili_get_wbi("https://api.bilibili.com/x/web-interface/wbi/search/type", params)
             .await?;
 
-        if !val.pointer("/data/result").is_some_and(Value::is_array)
-            && val.pointer("/data/numResults").and_then(Value::as_u64) != Some(0)
-        {
+        let total_results = val
+            .pointer("/data/numResults")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total_pages = val
+            .pointer("/data/numPages")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+
+        if !val.pointer("/data/result").is_some_and(Value::is_array) && total_results != 0 {
             return Err(DomainError::Parse("B 站搜索响应缺少结果列表".into()));
         }
         let mut results = Vec::new();
@@ -970,7 +1129,8 @@ impl BiliProvider {
                     cid: None,
                     title,
                     uploader: strip_html_tags(item.get("author").and_then(Value::as_str).unwrap_or("")),
-                    uploader_mid: item.get("mid")
+                    uploader_mid: item
+                        .get("mid")
                         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
                         .unwrap_or(0),
                     cover_url: normalize_url(item.get("pic").and_then(|v| v.as_str()).unwrap_or("")),
@@ -982,7 +1142,184 @@ impl BiliProvider {
                 });
             }
         }
-        Ok(results)
+        Ok(BiliPagedSearch {
+            candidates: results,
+            total_results,
+            total_pages,
+        })
+    }
+
+    /// Zero-cookie public keyword suggestions (swallows upstream failures silently).
+    pub async fn fetch_bili_suggest(&self, term: &str) -> Vec<String> {
+        let q = term.trim();
+        if q.is_empty() {
+            return vec![];
+        }
+        let Ok(resp) = self
+            .public_client
+            .get("https://s.search.bilibili.com/main/suggest")
+            .query(&[("term", q), ("main_ver", "v1")])
+            .timeout(Duration::from_millis(1800))
+            .send()
+            .await
+        else {
+            return vec![];
+        };
+        let Ok(val) = resp.json::<Value>().await else {
+            return vec![];
+        };
+        let mut out = Vec::new();
+        if let Some(arr) = val.pointer("/result/tag").and_then(Value::as_array) {
+            for entry in arr.iter().take(8) {
+                if let Some(raw) = entry.get("value").and_then(Value::as_str) {
+                    let clean = strip_html_tags(raw);
+                    if !clean.is_empty() && !out.contains(&clean) {
+                        out.push(clean);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Fast single-page favorite folder fetch for paginated search view.
+    pub async fn get_fav_folder_page(
+        &self,
+        media_id: u64,
+        page: u32,
+    ) -> DomainResult<(String, u64, bool, Vec<BiliSearchCandidate>)> {
+        if media_id == 0 {
+            return Err(DomainError::InvalidInput("收藏夹 ID 无效".into()));
+        }
+        self.throttle_interactive(250).await;
+        let val = self
+            .bili_get_json(
+                "https://api.bilibili.com/x/v3/fav/resource/list",
+                &[
+                    ("media_id".into(), media_id.to_string()),
+                    ("pn".into(), page.max(1).to_string()),
+                    ("ps".into(), "20".into()),
+                    ("platform".into(), "web".into()),
+                ],
+            )
+            .await?;
+
+        let folder_title = val
+            .pointer("/data/info/title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("B站收藏夹")
+            .to_string();
+        let total = val
+            .pointer("/data/info/media_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let has_more = val
+            .pointer("/data/has_more")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut list = Vec::new();
+        if let Some(arr) = val.pointer("/data/medias").and_then(|v| v.as_array()) {
+            for m in arr {
+                let bvid = m
+                    .get("bvid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let title = m.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                if bvid.is_empty() || title == "已失效视频" {
+                    continue;
+                }
+                list.push(BiliSearchCandidate {
+                    bvid,
+                    cid: None,
+                    title: title.to_string(),
+                    uploader: m
+                        .pointer("/upper/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    uploader_mid: m
+                        .pointer("/upper/mid")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    cover_url: normalize_url(m.get("cover").and_then(|v| v.as_str()).unwrap_or("")),
+                    duration_ms: m.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) * 1000,
+                    play_count: m
+                        .pointer("/cnt_info/play")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    tid: 3,
+                    match_score: 100.0,
+                    score_reason: "B站收藏夹".into(),
+                });
+            }
+        }
+        Ok((folder_title, total, has_more, list))
+    }
+
+    /// Paginated fetch of a Bilibili user's uploaded videos (prefers music zone tid=3, falls back to all).
+    pub async fn get_space_videos_page(
+        &self,
+        mid: u64,
+        page: u32,
+        music_only: bool,
+    ) -> DomainResult<(String, u64, bool, Vec<BiliSearchCandidate>)> {
+        if mid == 0 {
+            return Err(DomainError::InvalidInput("UP 主 UID 无效".into()));
+        }
+        self.throttle_interactive(250).await;
+        let val = self
+            .bili_get_wbi(
+                "https://api.bilibili.com/x/space/wbi/arc/search",
+                vec![
+                    ("mid".into(), mid.to_string()),
+                    ("pn".into(), page.max(1).to_string()),
+                    ("ps".into(), "20".into()),
+                    ("order".into(), "pubdate".into()),
+                    ("tid".into(), if music_only { "3".into() } else { "0".into() }),
+                ],
+            )
+            .await?;
+
+        let total = val
+            .pointer("/data/page/count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let mut list = Vec::new();
+        let mut up_name = format!("UP主 {mid}");
+        if let Some(arr) = val.pointer("/data/list/vlist").and_then(|v| v.as_array()) {
+            for v in arr {
+                let bvid = v.get("bvid").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if bvid.is_empty() {
+                    continue;
+                }
+                let author = strip_html_tags(v.get("author").and_then(|x| x.as_str()).unwrap_or(""));
+                if !author.is_empty() {
+                    up_name = author.clone();
+                }
+                list.push(BiliSearchCandidate {
+                    bvid,
+                    cid: None,
+                    title: strip_html_tags(v.get("title").and_then(|x| x.as_str()).unwrap_or("")),
+                    uploader: author,
+                    uploader_mid: mid,
+                    cover_url: normalize_url(v.get("pic").and_then(|x| x.as_str()).unwrap_or("")),
+                    duration_ms: parse_duration_str_ms(
+                        v.get("length").and_then(|x| x.as_str()).unwrap_or("0:00"),
+                    ),
+                    play_count: v
+                        .get("play")
+                        .and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok()))
+                        .unwrap_or(0),
+                    tid: v.get("typeid").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    match_score: 0.0,
+                    score_reason: "UP主投稿".into(),
+                });
+            }
+        }
+        let has_more = (page as u64 * 20) < total;
+        Ok((up_name, total, has_more, list))
     }
 
     /// Fetch music zone hot tracks using reliable ranking/region (avoids ranking/v2 -400/-352)

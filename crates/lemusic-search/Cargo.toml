@@ -1,0 +1,9 @@
+[package]
+name = "lemusic-search"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lemusic-domain.workspace = true
+regex.workspace = true
+serde.workspace = true

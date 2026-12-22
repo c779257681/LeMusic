@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,6 +7,7 @@ use lemusic_domain::{
     AnalysisMethod, AnalysisStatus, AppSettings, BiliSearchCandidate, CacheStats, DomainError,
     DomainResult, ImportJob, ImportJobItem, ImportMatchStatus, MediaSource, PlayEvent,
     PlayEventType, Playlist, PlaylistDetail, QualityTier, RecognitionResult, Track,
+    WorkSourceMapping, VERIFIED_LABELS,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -159,7 +161,20 @@ impl Storage {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS work_source_map (
+                work_key    TEXT PRIMARY KEY,
+                bvid        TEXT NOT NULL,
+                cid         INTEGER,
+                part_index  INTEGER NOT NULL DEFAULT 1,
+                title       TEXT NOT NULL DEFAULT '',
+                artist      TEXT NOT NULL DEFAULT '',
+                score       REAL NOT NULL DEFAULT 0.0,
+                user_pinned INTEGER NOT NULL DEFAULT 0,
+                updated_at  INTEGER NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source_id);
+            CREATE INDEX IF NOT EXISTS idx_media_sources_bvid ON media_sources(bvid);
             CREATE INDEX IF NOT EXISTS idx_play_events_time ON play_events(played_at DESC);
             CREATE INDEX IF NOT EXISTS idx_import_items_job ON import_job_items(job_id);
             "#,
@@ -934,6 +949,31 @@ impl Storage {
                 );
             }
         }
+
+        // Cross-user shared cache adoption: if another user already cached this track on disk, reuse it immediately
+        let shared_path = self.cache_path_for(cache_key);
+        if let Ok(meta) = fs::metadata(&shared_path) {
+            if meta.is_file() && meta.len() > 0 {
+                let quality_id = cache_key
+                    .rsplit(':')
+                    .next()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO audio_cache (cache_key, file_path, file_size_bytes, quality_id, is_pinned, last_accessed)
+                     VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                    params![
+                        cache_key,
+                        shared_path.to_string_lossy().to_string(),
+                        meta.len() as i64,
+                        quality_id,
+                        Utc::now().timestamp(),
+                    ],
+                );
+                return Ok(Some(shared_path));
+            }
+        }
+
         Ok(None)
     }
 
@@ -944,8 +984,21 @@ impl Storage {
         bytes: &[u8],
         max_cache_mb: u64,
     ) -> DomainResult<PathBuf> {
+        fs::create_dir_all(&self.cache_dir).map_err(|e| DomainError::Storage(e.to_string()))?;
         let path = self.cache_path_for(cache_key);
-        fs::write(&path, bytes).map_err(|e| DomainError::Storage(e.to_string()))?;
+        // Atomic write via temp file + rename to prevent torn reads across concurrent multi-user requests
+        let tmp_path = self
+            .cache_dir
+            .join(format!(".tmp-{}.audio", Uuid::new_v4().simple()));
+        fs::write(&tmp_path, bytes).map_err(|e| DomainError::Storage(e.to_string()))?;
+        if let Err(rename_err) = fs::rename(&tmp_path, &path) {
+            if path.exists() {
+                let _ = fs::remove_file(&tmp_path);
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(DomainError::Storage(rename_err.to_string()));
+            }
+        }
 
         let now = Utc::now().timestamp();
         let conn = self.conn.lock();
@@ -1027,23 +1080,46 @@ impl Storage {
         for p in paths {
             let _ = fs::remove_file(p);
         }
+        // Also remove any shared-cache .audio files created by other tenants
+        if let Ok(entries) = fs::read_dir(&self.cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("audio") {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
         conn.execute("DELETE FROM audio_cache", [])
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         Ok(())
     }
 
     pub fn cache_stats(&self, max_cache_mb: u64) -> DomainResult<CacheStats> {
-        let conn = self.conn.lock();
-        let (count, bytes): (i64, i64) = conn
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(file_size_bytes), 0) FROM audio_cache",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(|e| DomainError::Storage(e.to_string()))?;
+        let mut count: usize = 0;
+        let mut bytes: u64 = 0;
+        if let Ok(entries) = fs::read_dir(&self.cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let is_audio = path.extension().and_then(|e| e.to_str()) == Some("audio");
+                let is_tmp = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with(".tmp-"))
+                    .unwrap_or(false);
+                if is_audio && !is_tmp {
+                    if let Ok(meta) = entry.metadata() {
+                        count += 1;
+                        bytes = bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
         Ok(CacheStats {
-            entry_count: count as usize,
-            total_bytes: bytes as u64,
+            entry_count: count,
+            total_bytes: bytes,
             max_bytes: max_cache_mb * 1024 * 1024,
             cache_dir: self.cache_dir.to_string_lossy().to_string(),
             is_portable: self.is_portable,
@@ -1068,6 +1144,220 @@ impl Storage {
             "recommendation_feedback": feedback,
         });
         serde_json::to_string_pretty(&payload).map_err(|e| DomainError::Parse(e.to_string()))
+    }
+
+    // ---- Search Hydration, Known Artists & Persistent Work-Source Bindings ----
+
+    pub fn get_work_source(&self, work_key: &str) -> DomainResult<Option<WorkSourceMapping>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT work_key, bvid, cid, part_index, title, artist, score, user_pinned, updated_at
+             FROM work_source_map WHERE work_key = ?1",
+            params![work_key],
+            |r| {
+                Ok(WorkSourceMapping {
+                    work_key: r.get(0)?,
+                    bvid: r.get(1)?,
+                    cid: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                    part_index: r.get::<_, i64>(3)? as u32,
+                    title: r.get(4)?,
+                    artist: r.get(5)?,
+                    score: r.get(6)?,
+                    user_pinned: r.get::<_, i64>(7)? != 0,
+                    updated_at: r.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| DomainError::Storage(e.to_string()))
+    }
+
+    pub fn put_work_source(&self, mapping: &WorkSourceMapping) -> DomainResult<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO work_source_map
+             (work_key, bvid, cid, part_index, title, artist, score, user_pinned, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(work_key) DO UPDATE SET
+               bvid = excluded.bvid,
+               cid = excluded.cid,
+               part_index = excluded.part_index,
+               title = excluded.title,
+               artist = excluded.artist,
+               score = excluded.score,
+               user_pinned = excluded.user_pinned,
+               updated_at = excluded.updated_at",
+            params![
+                mapping.work_key,
+                mapping.bvid,
+                mapping.cid.map(|v| v as i64),
+                mapping.part_index as i64,
+                mapping.title,
+                mapping.artist,
+                mapping.score,
+                if mapping.user_pinned { 1 } else { 0 },
+                mapping.updated_at,
+            ],
+        )
+        .map_err(|e| DomainError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_work_sources_batch(
+        &self,
+        keys: &[String],
+    ) -> DomainResult<HashMap<String, WorkSourceMapping>> {
+        let mut out = HashMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT work_key, bvid, cid, part_index, title, artist, score, user_pinned, updated_at
+                 FROM work_source_map WHERE work_key = ?1",
+            )
+            .map_err(|e| DomainError::Storage(e.to_string()))?;
+        for k in keys {
+            if let Some(m) = stmt
+                .query_row(params![k], |r| {
+                    Ok(WorkSourceMapping {
+                        work_key: r.get(0)?,
+                        bvid: r.get(1)?,
+                        cid: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                        part_index: r.get::<_, i64>(3)? as u32,
+                        title: r.get(4)?,
+                        artist: r.get(5)?,
+                        score: r.get(6)?,
+                        user_pinned: r.get::<_, i64>(7)? != 0,
+                        updated_at: r.get(8)?,
+                    })
+                })
+                .optional()
+                .map_err(|e| DomainError::Storage(e.to_string()))?
+            {
+                out.insert(k.clone(), m);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch-hydrate search results from SQLite: returns
+    /// `(tracks_by_id, playlist_track_ids, library_bvids)`.
+    pub fn hydrate_tracks_snapshot(
+        &self,
+        ids: &[String],
+    ) -> DomainResult<(HashMap<String, Track>, HashSet<String>, HashSet<String>)> {
+        let conn = self.conn.lock();
+        let mut by_id = HashMap::new();
+
+        if !ids.is_empty() {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.id, t.source_id, s.bvid, s.cid, s.part_index, t.title, s.origin_title,
+                            t.artist, t.album, s.cover_url, s.total_dur_ms, t.trim_start_ms, t.trim_end_ms,
+                            t.loudness_lufs, t.chromaprint, t.audio_embedding, t.lyric_content, t.lyric_offset_ms,
+                            s.analysis_status, s.analysis_method, t.quality_tier, t.is_user_edited, s.is_invalid, t.created_at,
+                            EXISTS(SELECT 1 FROM playlist_tracks pt WHERE pt.playlist_id = ?2 AND pt.track_id = t.id)
+                     FROM tracks t
+                     JOIN media_sources s ON t.source_id = s.id
+                     WHERE t.id = ?1",
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+
+            for id in ids {
+                if let Some(track) = stmt
+                    .query_row(params![id, LIKED_PLAYLIST_ID], row_to_track)
+                    .optional()
+                    .map_err(|e| DomainError::Storage(e.to_string()))?
+                {
+                    by_id.insert(id.clone(), track);
+                }
+            }
+        }
+
+        let mut playlist_ids = HashSet::new();
+        let mut library_bvids = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT pt.track_id, s.bvid
+                     FROM playlist_tracks pt
+                     JOIN tracks t ON pt.track_id = t.id
+                     JOIN media_sources s ON t.source_id = s.id",
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+            for row in rows.flatten() {
+                playlist_ids.insert(row.0);
+                if let Some(b) = row.1 {
+                    if !b.is_empty() {
+                        library_bvids.insert(b);
+                    }
+                }
+            }
+        }
+
+        Ok((by_id, playlist_ids, library_bvids))
+    }
+
+    /// Collect known artist names from local tracks & offline verified-label songs.
+    pub fn list_known_artists(&self) -> DomainResult<HashSet<String>> {
+        let mut artists = HashSet::new();
+        let conn = self.conn.lock();
+        {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT artist FROM tracks WHERE artist != '' AND artist != '未知歌手' LIMIT 2000")
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+            for a in rows.flatten() {
+                artists.insert(a);
+            }
+        }
+        drop(conn);
+        // Also collect from offline verified-label catalog songs
+        for v in self.rec_list::<serde_json::Value>("songs").unwrap_or_default() {
+            if let Some(a) = v.pointer("/track/artist").and_then(|x| x.as_str()) {
+                if !a.is_empty() && a != "未知歌手" {
+                    artists.insert(a.to_string());
+                }
+            }
+        }
+        Ok(artists)
+    }
+
+    /// Collect all strictly verified label MIDs (built-in + runtime verified in `recommendation_data`).
+    pub fn list_verified_label_mids(&self) -> DomainResult<HashSet<u64>> {
+        let mut mids = HashSet::new();
+        for &(name, id) in VERIFIED_LABELS {
+            if id != 0 {
+                mids.insert(id);
+            } else if let Ok(Some(verified)) = self.rec_get::<u64>("verified", name) {
+                if verified != 0 {
+                    mids.insert(verified);
+                }
+            }
+        }
+        Ok(mids)
+    }
+
+    /// Load offline verified-label catalog songs stored by recommender sync (for instant local search & source binding).
+    pub fn list_offline_label_tracks(&self) -> DomainResult<Vec<(Track, u64, u64)>> {
+        let mut out = Vec::new();
+        for v in self.rec_list::<serde_json::Value>("songs").unwrap_or_default() {
+            if let Some(track_val) = v.get("track") {
+                if let Ok(track) = serde_json::from_value::<Track>(track_val.clone()) {
+                    let mid = v.get("mid").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let plays = v.get("plays").and_then(|x| x.as_u64()).unwrap_or(0);
+                    out.push((track, mid, plays));
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

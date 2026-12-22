@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/lemusic-domain",
+    "crates/lemusic-search",
     "crates/lemusic-storage",
     "crates/lemusic-provider",
     "crates/lemusic-audio",
@@ -45,6 +46,7 @@ rand = "0.8"
 qrcode = "0.14"
 
 lemusic-domain = { path = "crates/lemusic-domain" }
+lemusic-search = { path = "crates/lemusic-search" }
 lemusic-storage = { path = "crates/lemusic-storage" }
 lemusic-provider = { path = "crates/lemusic-provider" }
 lemusic-audio = { path = "crates/lemusic-audio" }

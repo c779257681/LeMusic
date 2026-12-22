@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 lemusic-domain.workspace = true
+lemusic-search.workspace = true
 lemusic-audio.workspace = true
 rustfft.workspace = true
 regex.workspace = true

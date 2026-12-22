@@ -7,9 +7,11 @@ use std::sync::Arc;
 use lemusic_core::LeMusicCore;
 use lemusic_domain::{
     AppCommand, AppSettings, AudioDeviceInfo, AuthState, BiliFavFolder, CacheStats, CoreEvent,
-    EventSink, ImportJob, ImportJobItem, LanServerStatus, PlaybackReport, PlayerSnapshot, Playlist,
-    PlaylistDetail, PreparedAudioTrack, QrLoginPollResult, QrLoginSession, QualityTier,
-    RecommendationFeedbackEntry, RecommendationItem, TasteProfileSummary, Track,
+    EventSink, ImportJob, ImportJobItem, LanServerStatus, PinSourceRequest, PlaybackReport,
+    PlayerSnapshot, Playlist, PlaylistDetail, PreparedAudioTrack, QrLoginPollResult,
+    QrLoginSession, QualityTier, RecommendationFeedbackEntry, RecommendationItem,
+    ResolveSourceRequest, ResolveSourceResponse, SearchRequest, SearchResponse, SearchSuggestion,
+    TasteProfileSummary, Track,
 };
 use lemusic_http::{start_server, HttpServerConfig, HttpServerHandle};
 use lemusic_platform_win::create_windows_adapters;
@@ -124,6 +126,41 @@ async fn search_or_parse(
     state
         .core
         .search_or_parse_input(&input, music_only, &order, page)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn search_music(state: State<'_, AppState>, req: SearchRequest) -> CmdResult<SearchResponse> {
+    state.core.search(req).await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn search_suggest(
+    state: State<'_, AppState>,
+    q: String,
+) -> CmdResult<Vec<SearchSuggestion>> {
+    state.core.search_suggest(&q).await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn resolve_search_source(
+    state: State<'_, AppState>,
+    req: ResolveSourceRequest,
+) -> CmdResult<ResolveSourceResponse> {
+    state.core.resolve_search_source(req).await.map_err(map_err)
+}
+
+#[tauri::command]
+fn pin_search_source(state: State<'_, AppState>, req: PinSourceRequest) -> CmdResult<Track> {
+    state.core.pin_search_source(req).map_err(map_err)
+}
+
+#[tauri::command]
+async fn expand_video_tracks(state: State<'_, AppState>, bvid: String) -> CmdResult<Vec<Track>> {
+    state
+        .core
+        .expand_bili_video_tracks_hydrated(&bvid)
         .await
         .map_err(map_err)
 }
@@ -496,6 +533,11 @@ fn main() {
             poll_qr_login,
             list_bili_favs,
             search_or_parse,
+            search_music,
+            search_suggest,
+            resolve_search_source,
+            pin_search_source,
+            expand_video_tracks,
             get_daily_recommendations,
             next_fm_tracks,
             get_music_ranking,

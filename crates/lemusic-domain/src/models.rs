@@ -483,6 +483,10 @@ pub struct PlayerSnapshot {
     pub current_lyric_line: Option<String>,
 }
 
+fn default_catalog_search() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub quality_preference: QualityPreference,
@@ -497,6 +501,8 @@ pub struct AppSettings {
     pub accent_color: String,
     pub eq: EqSettings,
     pub byok_audd_token: Option<String>,
+    #[serde(default = "default_catalog_search")]
+    pub use_catalog_search: bool,
 }
 
 impl Default for AppSettings {
@@ -514,6 +520,7 @@ impl Default for AppSettings {
             accent_color: "#1ECE9A".to_string(),
             eq: EqSettings::default(),
             byok_audd_token: None,
+            use_catalog_search: true,
         }
     }
 }
@@ -549,6 +556,39 @@ pub struct PlaybackReport {
     pub event_type: PlayEventType,
 }
 
+/// User account role in multi-user server deployments
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRole {
+    Admin,
+    Member,
+}
+
+/// Public profile for a LeMusic Web Server account (never includes password hashes)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserProfile {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: UserRole,
+    pub created_at: i64,
+    pub last_login_at: Option<i64>,
+    pub disabled: bool,
+}
+
+/// Invite code metadata managed by server administrators
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteCodeInfo {
+    pub code: String,
+    pub note: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub max_uses: u32,
+    pub used_count: u32,
+    pub revoked: bool,
+}
+
 /// Gateway health and capability discovery response
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerHealth {
@@ -558,6 +598,16 @@ pub struct ServerHealth {
     pub remote_control_enabled: bool,
     pub auth_required: bool,
     pub authenticated: bool,
+    #[serde(default)]
+    pub auth_mode: String, // "accounts" | "password" | "none"
+    #[serde(default)]
+    pub needs_setup: bool,
+    #[serde(default)]
+    pub setup_requires_password: bool,
+    #[serde(default)]
+    pub registration_mode: String, // "invite_only" | "open" | "closed"
+    #[serde(default)]
+    pub current_user: Option<UserProfile>,
 }
 
 /// Status of optional Desktop-embedded LAN Web Companion server

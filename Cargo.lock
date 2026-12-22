@@ -2137,6 +2137,7 @@ dependencies = [
  "lemusic-provider",
  "lemusic-recognizer",
  "lemusic-recommender",
+ "lemusic-search",
  "lemusic-storage",
  "parking_lot",
  "rand 0.8.8",
@@ -2170,14 +2171,17 @@ dependencies = [
  "lemusic-core",
  "lemusic-domain",
  "lemusic-platform-server",
+ "parking_lot",
  "percent-encoding",
  "reqwest 0.12.28",
  "ring",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2229,6 +2233,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "lemusic-domain",
+ "lemusic-search",
  "md5",
  "parking_lot",
  "qrcode",
@@ -2247,6 +2252,7 @@ version = "0.1.0"
 dependencies = [
  "lemusic-audio",
  "lemusic-domain",
+ "lemusic-search",
  "md5",
  "regex",
  "rustfft",
@@ -2264,6 +2270,15 @@ dependencies = [
  "serde",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "lemusic-search"
+version = "0.1.0"
+dependencies = [
+ "lemusic-domain",
+ "regex",
+ "serde",
 ]
 
 [[package]]

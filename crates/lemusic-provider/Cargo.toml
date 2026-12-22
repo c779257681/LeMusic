@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 lemusic-domain.workspace = true
+lemusic-search.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
