@@ -1,6 +1,9 @@
 name: Web CD (GHCR + VPS SSH Auto-Deploy)
 
 on:
+  push:
+    tags:
+      - "web-v*"
   workflow_dispatch:
     inputs:
       skip_deploy:
@@ -93,7 +96,7 @@ jobs:
           tags: |
             type=raw,value=web-latest,enable=${{ github.ref == 'refs/heads/feat/web-player' || startsWith(github.ref, 'refs/tags/web-v') }}
             type=raw,value=web-sha-${{ steps.repo.outputs.short_sha }}
-            type=semver,pattern={{version}},prefix=web-,enable=${{ startsWith(github.ref, 'refs/tags/web-v') }}
+            type=ref,event=tag
 
       - name: Build and push image
         uses: docker/build-push-action@v6
