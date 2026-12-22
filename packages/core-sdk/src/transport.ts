@@ -8,6 +8,8 @@ import type {
   CoreEvent,
   ImportJob,
   ImportJobItem,
+  InviteCodeInfo,
+  PinSourceRequest,
   PlaybackReport,
   PlayerSnapshot,
   Playlist,
@@ -18,9 +20,16 @@ import type {
   QualityTier,
   RecommendationFeedbackEntry,
   RecommendationItem,
+  ResolveSourceRequest,
+  ResolveSourceResponse,
+  SearchRequest,
+  SearchResponse,
+  SearchSuggestion,
   ServerHealth,
   TasteProfileSummary,
   Track,
+  UserProfile,
+  UserRole,
 } from "./types";
 
 export type UnlistenFn = () => void;
@@ -50,6 +59,11 @@ export interface CoreTransport {
     order: string,
     page: number
   ): Promise<Track[]>;
+  searchMusic(req: SearchRequest, signal?: AbortSignal): Promise<SearchResponse>;
+  searchSuggest(q: string, signal?: AbortSignal): Promise<SearchSuggestion[]>;
+  resolveSearchSource(req: ResolveSourceRequest): Promise<ResolveSourceResponse>;
+  pinSearchSource(req: PinSourceRequest): Promise<Track>;
+  expandVideoTracks(bvid: string): Promise<Track[]>;
   getDailyRecommendations(
     count: number,
     seedBvid?: string | null
@@ -83,6 +97,44 @@ export interface CoreTransport {
   getHealth?(): Promise<ServerHealth>;
   loginSession?(password: string): Promise<void>;
   logoutSession?(): Promise<void>;
+  setupAdminAccount?(req: {
+    username: string;
+    display_name?: string;
+    password: string;
+    setup_password?: string;
+  }): Promise<UserProfile>;
+  loginAccount?(username: string, password: string): Promise<UserProfile>;
+  registerAccount?(req: {
+    username: string;
+    display_name?: string;
+    password: string;
+    invite_code?: string;
+  }): Promise<UserProfile>;
+  changeAccountPassword?(currentPassword: string, newPassword: string): Promise<void>;
+  adminListUsers?(): Promise<UserProfile[]>;
+  adminCreateUser?(req: {
+    username: string;
+    display_name?: string;
+    password: string;
+    role?: UserRole;
+  }): Promise<UserProfile>;
+  adminUpdateUser?(
+    userId: string,
+    patch: {
+      display_name?: string;
+      role?: UserRole;
+      disabled?: boolean;
+      new_password?: string;
+    }
+  ): Promise<UserProfile>;
+  adminDeleteUser?(userId: string): Promise<void>;
+  adminListInvites?(): Promise<InviteCodeInfo[]>;
+  adminCreateInvite?(req: {
+    note?: string;
+    max_uses?: number;
+    expires_in_hours?: number | null;
+  }): Promise<InviteCodeInfo>;
+  adminRevokeInvite?(code: string): Promise<void>;
   getRemoteSnapshot?(): Promise<PlayerSnapshot>;
   dispatchRemoteCommand?(cmd: AppCommand): Promise<void>;
   subscribe(

@@ -94,6 +94,8 @@ export class WebAudioPlaybackEngine {
   };
   private waveformPeaks: number[] = [];
   private isPrivateFm = false;
+  private currentFromSearch = false;
+  private preResolvingWorkKey: string | null = null;
 
   // Listen duration tracking (immune to progress bar seeking / OS sleep spikes)
   private accumulatedListenMs = 0;
@@ -236,17 +238,8 @@ export class WebAudioPlaybackEngine {
       }
     }
 
-    if (isSearch) {
-      void this.transport
-        .reportPlaybackEvent({
-          track,
-          listen_ms: 0,
-          completion_rate: 0,
-          event_type: "search_play",
-        })
-        .catch(() => {});
-    }
-
+    // Do NOT report SearchPlay at 0ms; settle ONLY after >= 30s & >= 50% effective listen!
+    this.currentFromSearch = isSearch;
     await this.loadAndPlayIndex(this.currentIndex);
   }
 
@@ -503,8 +496,40 @@ export class WebAudioPlaybackEngine {
     this.emitSnapshot();
 
     try {
+      let playable = track;
+      if (!playable.bvid && playable.source_id.startsWith("work:")) {
+        const workKey = playable.source_id.slice("work:".length);
+        const resolved = await this.transport.resolveSearchSource({
+          work_key: workKey,
+          title: playable.title,
+          artist: playable.artist,
+          album: playable.album,
+          reference_duration_ms: playable.total_dur_ms > 0 ? playable.total_dur_ms : null,
+          allow_covers: false,
+          force_refresh: false,
+        });
+        if (seq !== this.loadSeq) return;
+        if (!resolved.selected) {
+          this.status = "stopped";
+          this.callbacks.onToast(
+            "warning",
+            `暂未找到《${playable.title}》的匹配原版音源，可点击“切换音源”或切至 B 站直搜`
+          );
+          this.emitSnapshot();
+          return;
+        }
+        if (resolved.confidence === "medium") {
+          this.callbacks.onToast(
+            "info",
+            `已为《${playable.title}》匹配可用版本，可在更多菜单切换音源`
+          );
+        }
+        playable = resolved.selected;
+        this.queue[index] = { ...playable };
+      }
+
       const prepared = await this.transport.prepareTrackAudio(
-        track,
+        playable,
         this.qualityOverride,
         this.canBrowserPlayFlac()
       );
@@ -620,6 +645,8 @@ export class WebAudioPlaybackEngine {
       const rate = Math.min(1, Math.max(0, listened / eff));
       const eventType: PlayEventType =
         this.repeatMode === "single_loop" && rate >= 0.5 ? "repeat" : "complete";
+      const fromSearch = this.currentFromSearch;
+      this.currentFromSearch = false;
       this.accumulatedListenMs = 0;
       this.lastListenTs = null;
       void this.transport
@@ -630,6 +657,16 @@ export class WebAudioPlaybackEngine {
           event_type: eventType,
         })
         .catch(() => {});
+      if (fromSearch && listened >= 30_000 && rate >= 0.5) {
+        void this.transport
+          .reportPlaybackEvent({
+            track: cur,
+            listen_ms: listened,
+            completion_rate: Math.max(rate, 0.95),
+            event_type: "search_play",
+          })
+          .catch(() => {});
+      }
     }
 
     if (this.repeatMode === "single_loop" && this.currentIndex !== null) {
@@ -660,6 +697,8 @@ export class WebAudioPlaybackEngine {
     const eff = Math.max(1, (cur.trim_end_ms || cur.total_dur_ms || this.durationMs()) - cur.trim_start_ms);
     const listened = Math.min(this.accumulatedListenMs, eff);
     const rate = Math.min(1, Math.max(0, listened / eff));
+    const fromSearch = this.currentFromSearch;
+    this.currentFromSearch = false;
     this.accumulatedListenMs = 0;
     this.lastListenTs = null;
 
@@ -671,6 +710,16 @@ export class WebAudioPlaybackEngine {
         event_type: rate < 0.5 ? "skip" : "complete",
       })
       .catch(() => {});
+    if (fromSearch && listened >= 30_000 && rate >= 0.5) {
+      void this.transport
+        .reportPlaybackEvent({
+          track: cur,
+          listen_ms: listened,
+          completion_rate: rate,
+          event_type: "search_play",
+        })
+        .catch(() => {});
+    }
   }
 
   private onTick() {
@@ -691,6 +740,48 @@ export class WebAudioPlaybackEngine {
       this.trimEndTriggered = true;
       void this.handleTrackEnded();
       return;
+    }
+
+    // Pre-resolve ONLY the single next LazyPending catalog track 15s before end (zero burst!)
+    if (cur && this.currentIndex !== null) {
+      const endTarget =
+        this.autoTrimEnabled && cur.trim_end_ms > cur.trim_start_ms
+          ? cur.trim_end_ms
+          : this.durationMs();
+      if (endTarget > 20_000 && endTarget - posMs <= 15_000) {
+        const nextIdx = this.currentIndex + 1;
+        const nextTrack = this.queue[nextIdx];
+        if (
+          nextTrack &&
+          !nextTrack.bvid &&
+          nextTrack.source_id.startsWith("work:") &&
+          this.preResolvingWorkKey !== nextTrack.source_id
+        ) {
+          this.preResolvingWorkKey = nextTrack.source_id;
+          const workKey = nextTrack.source_id.slice("work:".length);
+          void this.transport
+            .resolveSearchSource({
+              work_key: workKey,
+              title: nextTrack.title,
+              artist: nextTrack.artist,
+              album: nextTrack.album,
+              reference_duration_ms: nextTrack.total_dur_ms > 0 ? nextTrack.total_dur_ms : null,
+              allow_covers: false,
+              force_refresh: false,
+            })
+            .then((res) => {
+              if (res.selected && this.queue[nextIdx]?.source_id === nextTrack.source_id) {
+                this.queue[nextIdx] = { ...res.selected };
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (this.preResolvingWorkKey === nextTrack.source_id) {
+                this.preResolvingWorkKey = null;
+              }
+            });
+        }
+      }
     }
 
     if (this.analyser && this.freqBuf) {

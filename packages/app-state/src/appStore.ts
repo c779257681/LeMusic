@@ -1,9 +1,10 @@
 import { defineStore } from "pinia";
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import {
   AuthRequiredError,
   type AppCommand,
   type AppSettings,
+  type ArtistCard,
   type AudioDeviceInfo,
   type AuthState,
   type BiliFavFolder,
@@ -18,10 +19,19 @@ import {
   type RecognitionResult,
   type RecommendationFeedbackEntry,
   type RecommendationItem,
+  type SearchDegradeInfo,
+  type SearchMode,
+  type SearchResponse,
+  type SearchResultItem,
+  type SearchScope,
+  type SearchSort,
+  type SearchSuggestion,
+  type SearchVersionFilter,
   type ServerHealth,
   type TasteProfileSummary,
   type Track,
   type UnlistenFn,
+  type UserProfile,
 } from "@lemusic/core-sdk";
 import { WebAudioPlaybackEngine } from "@lemusic/playback-web";
 import { getShell, getTransport } from "./runtime";
@@ -40,6 +50,49 @@ export interface ToastItem {
   id: number;
   level: string;
   message: string;
+}
+
+export interface SourcePickerState {
+  loading: boolean;
+  workKey: string;
+  title: string;
+  artist: string;
+  album: string | null;
+  durationMs: number | null;
+  allowCovers: boolean;
+  candidates: SearchResultItem[];
+  error: string | null;
+}
+
+export interface ExpandedMultiPState {
+  loading: boolean;
+  tracks: Track[];
+  error?: string;
+}
+
+const SEARCH_HISTORY_KEY = "lemusic_search_history_v1";
+const MAX_SEARCH_HISTORY = 20;
+
+function loadLocalSearchHistory(): string[] {
+  if (typeof localStorage === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(SEARCH_HISTORY_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, MAX_SEARCH_HISTORY)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalSearchHistory(items: string[]) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(items.slice(0, MAX_SEARCH_HISTORY)));
+  } catch {
+    // ignore quota errors
+  }
 }
 
 const LOCAL_PLAYBACK_COMMANDS = new Set<AppCommand["type"]>([
@@ -83,7 +136,10 @@ export const useAppStore = defineStore("app", () => {
 
   // Web Auth & Multi-mode Playback
   const serverHealth = ref<ServerHealth | null>(null);
+  const currentUser = ref<UserProfile | null>(null);
   const needsAccessLogin = ref(false);
+  const isMultiUserMode = computed(() => serverHealth.value?.auth_mode === "accounts");
+  const isServerAdmin = computed(() => currentUser.value?.role === "admin");
   const playerMode = ref<PlayerMode>("native");
   const lanServerStatus = ref<LanServerStatus | null>(null);
 
@@ -118,9 +174,34 @@ export const useAppStore = defineStore("app", () => {
   const feedbackHistory = ref<RecommendationFeedbackEntry[]>([]);
   const rankingTracks = ref<Track[]>([]);
   const rankingRid = ref<number>(3);
-  const searchQuery = ref("");
+  // Dual-Track Search State (draft strictly decoupled from committedQuery to prevent URL history spam!)
+  const searchDraft = ref("");
+  const committedSearchQuery = ref("");
+  const searchQuery = searchDraft; // Backward-compatible alias for input bindings
   const searchMusicOnly = ref(true);
+  const searchMode = ref<SearchMode | null>(null);
+  const activeSearchMode = ref<SearchMode>("music_catalog");
+  const searchScope = ref<SearchScope>("all");
+  const searchTid = ref<number | null>(null);
+  const searchSort = ref<SearchSort>("smart");
+  const searchVersion = ref<SearchVersionFilter>("all");
+  const searchPage = ref<number>(1);
+  const searchHasMore = ref<boolean>(false);
+  const searchTotalEstimate = ref<number | null>(null);
+  const searchResponse = ref<SearchResponse | null>(null);
+  const searchItems = ref<SearchResultItem[]>([]);
+  const searchLocalMatches = ref<SearchResultItem[]>([]);
+  const searchArtistCard = ref<ArtistCard | null>(null);
+  const searchDegrade = ref<SearchDegradeInfo | null>(null);
+  const searchError = ref<string | null>(null);
   const searchResults = ref<Track[]>([]);
+  const searchSuggestions = ref<SearchSuggestion[]>([]);
+  const loadingSuggest = ref(false);
+  const searchHistory = ref<string[]>(loadLocalSearchHistory());
+  const sourcePicker = ref<SourcePickerState | null>(null);
+  const expandedMultiP = ref<Record<string, ExpandedMultiPState>>({});
+  const pendingImportInput = ref("");
+
   const recentTracks = ref<Track[]>([]);
   const tasteSummary = ref<TasteProfileSummary | null>(null);
   const importJobs = ref<ImportJob[]>([]);
@@ -131,10 +212,16 @@ export const useAppStore = defineStore("app", () => {
   const cacheStats = ref<CacheStats | null>(null);
 
   const loadingSearch = ref(false);
+  const loadingMoreSearch = ref(false);
   const loadingRecs = ref(false);
   const loadingRanking = ref(false);
   const toasts = ref<ToastItem[]>([]);
   let toastSeq = 0;
+  let searchSeq = 0;
+  let searchAbort: AbortController | null = null;
+  let suggestSeq = 0;
+  let suggestAbort: AbortController | null = null;
+  let suggestDebounceTimer: number | null = null;
 
   let webEngine: WebAudioPlaybackEngine | null = null;
   let unsubscribeEvents: UnlistenFn | null = null;
@@ -266,12 +353,20 @@ export const useAppStore = defineStore("app", () => {
       // Shared domain commands (playlists, likes, AI trim/metadata, import, settings, Bili auth)
       await transport.dispatch(cmd);
 
+      if (cmd.type === "toggle_like") {
+        const nextLiked = !cmd.payload.track.is_liked;
+        syncSearchLikeState(cmd.payload.track.id, nextLiked);
+      }
+
       if (playerMode.value === "web") {
         if (cmd.type === "update_settings") {
           ensureWebEngine().applySettings(cmd.payload.settings);
         } else if (cmd.type === "toggle_like") {
           const updated = await transport.getTrack(cmd.payload.track.id);
-          if (updated) ensureWebEngine().applyUpdatedTrack(updated);
+          if (updated) {
+            ensureWebEngine().applyUpdatedTrack(updated);
+            syncSearchLikeState(updated.id, updated.is_liked);
+          }
         } else if (cmd.type === "update_track_trim" || cmd.type === "update_track_metadata") {
           const updated = await transport.getTrack(cmd.payload.track_id);
           if (updated) ensureWebEngine().applyUpdatedTrack(updated);
@@ -384,22 +479,328 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
-  async function runSearch(query?: string) {
+  function syncSearchLikeState(trackId: string, liked: boolean) {
+    for (const item of searchItems.value) {
+      if (item.track.id === trackId) {
+        item.track.is_liked = liked;
+        if (liked) item.in_library = true;
+      }
+      for (const alt of item.alternatives) {
+        if (alt.track.id === trackId) alt.track.is_liked = liked;
+      }
+    }
+    for (const item of searchLocalMatches.value) {
+      if (item.track.id === trackId) item.track.is_liked = liked;
+    }
+    for (const t of searchResults.value) {
+      if (t.id === trackId) t.is_liked = liked;
+    }
+  }
+
+  function addSearchHistory(q: string) {
+    const clean = q.trim();
+    if (!clean || clean.length > 60 || clean.startsWith("http://") || clean.startsWith("https://")) {
+      return;
+    }
+    const next = [clean, ...searchHistory.value.filter((x) => x !== clean)].slice(0, MAX_SEARCH_HISTORY);
+    searchHistory.value = next;
+    saveLocalSearchHistory(next);
+  }
+
+  function removeSearchHistory(q: string) {
+    searchHistory.value = searchHistory.value.filter((x) => x !== q);
+    saveLocalSearchHistory(searchHistory.value);
+  }
+
+  function clearSearchHistory() {
+    searchHistory.value = [];
+    saveLocalSearchHistory([]);
+  }
+
+  function fetchSearchSuggestions(draft: string) {
+    if (suggestDebounceTimer !== null) {
+      window.clearTimeout(suggestDebounceTimer);
+      suggestDebounceTimer = null;
+    }
+    const q = draft.trim();
+    if (!q) {
+      suggestAbort?.abort();
+      searchSuggestions.value = [];
+      loadingSuggest.value = false;
+      return;
+    }
+    suggestDebounceTimer = window.setTimeout(async () => {
+      const seq = ++suggestSeq;
+      suggestAbort?.abort();
+      const ctrl = new AbortController();
+      suggestAbort = ctrl;
+      loadingSuggest.value = true;
+      try {
+        const list = await getTransport().searchSuggest(q, ctrl.signal);
+        if (seq !== suggestSeq) return;
+        searchSuggestions.value = list;
+      } catch (e) {
+        if ((e as Error)?.name === "AbortError") return;
+      } finally {
+        if (seq === suggestSeq) loadingSuggest.value = false;
+      }
+    }, 220);
+  }
+
+  interface RunSearchOptions {
+    query?: string;
+    mode?: SearchMode | null;
+    scope?: SearchScope;
+    tid?: number | null;
+    sort?: SearchSort;
+    version?: SearchVersionFilter;
+    append?: boolean;
+    switchView?: boolean;
+  }
+
+  async function runSearch(input?: string | RunSearchOptions) {
     const transport = getTransport();
-    const q = (query ?? searchQuery.value).trim();
+    const opts: RunSearchOptions = typeof input === "string" ? { query: input } : input ?? {};
+
+    const q = (opts.query ?? searchDraft.value ?? committedSearchQuery.value).trim();
     if (!q) return;
-    searchQuery.value = q;
-    activeView.value = "search";
-    loadingSearch.value = true;
+
+    const append = Boolean(opts.append);
+    const nextPage = append ? searchPage.value + 1 : 1;
+
+    if (opts.mode !== undefined) searchMode.value = opts.mode;
+    if (opts.scope !== undefined) {
+      searchScope.value = opts.scope;
+      searchMusicOnly.value = opts.scope === "music_zone" || opts.scope === "all";
+    }
+    if (opts.tid !== undefined) searchTid.value = opts.tid;
+    if (opts.sort !== undefined) searchSort.value = opts.sort;
+    if (opts.version !== undefined) searchVersion.value = opts.version;
+
+    // Reset mode to auto when query string itself changes cleanly without explicit mode override
+    const isNewQuery = q !== committedSearchQuery.value;
+    if (isNewQuery && opts.mode === undefined && !append) {
+      searchMode.value = null;
+      searchTid.value = null;
+      searchVersion.value = "all";
+      if (searchScope.value === "all_zones" || searchScope.value === "music_zone") {
+        searchScope.value = "all";
+      }
+    }
+
+    searchDraft.value = q;
+    committedSearchQuery.value = q;
+    if (opts.switchView !== false) {
+      activeView.value = "search";
+    }
+
+    // Cancel any in-flight suggestion & older search request to eliminate race conditions!
+    suggestAbort?.abort();
+    searchSuggestions.value = [];
+    if (!append) {
+      searchAbort?.abort();
+      expandedMultiP.value = {};
+    }
+    const ctrl = new AbortController();
+    searchAbort = ctrl;
+    const seq = ++searchSeq;
+
+    if (append) {
+      if (loadingMoreSearch.value || !searchHasMore.value) return;
+      loadingMoreSearch.value = true;
+    } else {
+      loadingSearch.value = true;
+      searchError.value = null;
+      addSearchHistory(q);
+    }
+
     try {
-      searchResults.value = await transport.searchOrParse(q, searchMusicOnly.value, "totalrank", 1);
-      if (searchResults.value.length === 0) {
-        pushToast("info", "未搜索到相关曲目，可尝试关闭“仅音乐区”");
+      const resp = await transport.searchMusic(
+        {
+          query: q,
+          mode: searchMode.value,
+          scope: searchScope.value,
+          tid: searchTid.value,
+          sort: searchSort.value,
+          version: searchVersion.value,
+          page: nextPage,
+          page_size: 20,
+        },
+        ctrl.signal
+      );
+      if (seq !== searchSeq) return;
+
+      searchResponse.value = resp;
+      activeSearchMode.value = resp.mode;
+      searchPage.value = resp.page;
+      searchHasMore.value = resp.has_more;
+      searchTotalEstimate.value = resp.total_estimate;
+      searchDegrade.value = resp.degrade;
+
+      if (append) {
+        const existingKeys = new Set(searchItems.value.map((i) => i.track.id));
+        const merged = [...searchItems.value];
+        for (const it of resp.items) {
+          if (!existingKeys.has(it.track.id)) {
+            existingKeys.add(it.track.id);
+            merged.push(it);
+          }
+        }
+        searchItems.value = merged;
+      } else {
+        searchItems.value = resp.items;
+        searchLocalMatches.value = resp.local_matches;
+        searchArtistCard.value = resp.artist_card;
+      }
+      searchResults.value = searchItems.value.map((i) => i.track);
+    } catch (e) {
+      if ((e as Error)?.name === "AbortError" || seq !== searchSeq) return;
+      const msg = e instanceof Error ? e.message : String(e);
+      if (!append) {
+        searchError.value = msg;
+      }
+      handleError(e);
+    } finally {
+      if (seq === searchSeq) {
+        loadingSearch.value = false;
+        loadingMoreSearch.value = false;
+      }
+    }
+  }
+
+  async function loadMoreSearch() {
+    if (!searchHasMore.value || loadingMoreSearch.value || loadingSearch.value) return;
+    await runSearch({ append: true, switchView: false });
+  }
+
+  async function playSearchItem(item: SearchResultItem, list: SearchResultItem[] = searchItems.value) {
+    const queue = list.map((x) => x.track);
+    await dispatch({
+      type: "play_search_result",
+      payload: { track: item.track, replace_queue: queue },
+    });
+  }
+
+  async function openSourcePicker(
+    target:
+      | SearchResultItem
+      | {
+          workKey: string;
+          title: string;
+          artist: string;
+          album?: string | null;
+          durationMs?: number | null;
+        },
+    allowCovers = false
+  ) {
+    const isItem = "track" in target;
+    const workKey = isItem
+      ? target.work_key ||
+        (target.track.source_id.startsWith("work:")
+          ? target.track.source_id.slice("work:".length)
+          : `${target.track.artist}::${target.track.title}`)
+      : target.workKey;
+    const title = isItem ? target.track.title : target.title;
+    const artist = isItem ? target.track.artist : target.artist;
+    const album = isItem ? target.track.album : target.album ?? null;
+    const durationMs = isItem
+      ? target.track.total_dur_ms > 0
+        ? target.track.total_dur_ms
+        : null
+      : target.durationMs ?? null;
+
+    sourcePicker.value = {
+      loading: true,
+      workKey,
+      title,
+      artist,
+      album,
+      durationMs,
+      allowCovers,
+      candidates: [],
+      error: null,
+    };
+
+    try {
+      const res = await getTransport().resolveSearchSource({
+        work_key: workKey,
+        title,
+        artist,
+        album,
+        reference_duration_ms: durationMs,
+        allow_covers: allowCovers,
+        force_refresh: true,
+      });
+      if (!sourcePicker.value || sourcePicker.value.workKey !== workKey) return;
+      sourcePicker.value.candidates = res.candidates;
+      sourcePicker.value.loading = false;
+    } catch (e) {
+      if (!sourcePicker.value || sourcePicker.value.workKey !== workKey) return;
+      sourcePicker.value.error = e instanceof Error ? e.message : String(e);
+      sourcePicker.value.loading = false;
+    }
+  }
+
+  async function selectPinnedSource(candidate: SearchResultItem, playImmediately = true) {
+    const picker = sourcePicker.value;
+    if (!picker) return;
+    try {
+      const bound = await getTransport().pinSearchSource({
+        work_key: picker.workKey,
+        title: picker.title,
+        artist: picker.artist,
+        album: picker.album,
+        track: candidate.track,
+      });
+      // Update matching search list entry in place
+      for (const item of searchItems.value) {
+        if (item.work_key === picker.workKey || item.track.source_id === `work:${picker.workKey}`) {
+          item.track = { ...bound };
+          item.source_status = "ready";
+          if (!item.badges.includes("已指定音源")) {
+            item.badges = ["已指定音源", ...item.badges.filter((b) => b !== "已就绪")];
+          }
+        }
+      }
+      sourcePicker.value = null;
+      if (playImmediately) {
+        await dispatch({
+          type: "play_track",
+          payload: { track: bound, replace_queue: null },
+        });
       }
     } catch (e) {
       handleError(e);
-    } finally {
-      loadingSearch.value = false;
+    }
+  }
+
+  async function toggleExpandMultiP(bvid: string) {
+    if (!bvid) return;
+    if (expandedMultiP.value[bvid]) {
+      const copy = { ...expandedMultiP.value };
+      delete copy[bvid];
+      expandedMultiP.value = copy;
+      return;
+    }
+    expandedMultiP.value = {
+      ...expandedMultiP.value,
+      [bvid]: { loading: true, tracks: [] },
+    };
+    try {
+      const tracks = await getTransport().expandVideoTracks(bvid);
+      expandedMultiP.value = {
+        ...expandedMultiP.value,
+        [bvid]: { loading: false, tracks },
+      };
+    } catch (e) {
+      expandedMultiP.value = {
+        ...expandedMultiP.value,
+        [bvid]: {
+          loading: false,
+          tracks: [],
+          error: e instanceof Error ? e.message : String(e),
+        },
+      };
     }
   }
 
@@ -506,6 +907,89 @@ export const useAppStore = defineStore("app", () => {
     await init();
   }
 
+  async function setupAdminAccount(req: {
+    username: string;
+    display_name?: string;
+    password: string;
+    setup_password?: string;
+  }) {
+    const transport = getTransport();
+    if (!transport.setupAdminAccount) return;
+    currentUser.value = await transport.setupAdminAccount(req);
+    needsAccessLogin.value = false;
+    pushToast("success", `管理员账号 ${currentUser.value.display_name} 创建成功`);
+    await init();
+  }
+
+  async function loginAccount(username: string, password: string) {
+    const transport = getTransport();
+    if (!transport.loginAccount) return;
+    currentUser.value = await transport.loginAccount(username, password);
+    needsAccessLogin.value = false;
+    pushToast("success", `欢迎回来，${currentUser.value.display_name}`);
+    await init();
+  }
+
+  async function registerAccount(req: {
+    username: string;
+    display_name?: string;
+    password: string;
+    invite_code?: string;
+  }) {
+    const transport = getTransport();
+    if (!transport.registerAccount) return;
+    currentUser.value = await transport.registerAccount(req);
+    needsAccessLogin.value = false;
+    pushToast("success", `账号 ${currentUser.value.display_name} 注册成功`);
+    await init();
+  }
+
+  async function changeAccountPassword(currentPassword: string, newPassword: string) {
+    const transport = getTransport();
+    if (!transport.changeAccountPassword) return;
+    await transport.changeAccountPassword(currentPassword, newPassword);
+    pushToast("success", "密码修改成功，当前登录会话已刷新");
+  }
+
+  async function logoutAccount() {
+    const transport = getTransport();
+    try {
+      await transport.logoutSession?.();
+    } catch {
+      // ignore network error on logout
+    }
+    webEngine?.stop();
+    webEngine?.clearQueue();
+    unsubscribeEvents?.();
+    unsubscribeEvents = null;
+
+    currentUser.value = null;
+    authState.value = { status: "logged_out" };
+    biliFavs.value = [];
+    playlists.value = [];
+    currentPlaylistDetail.value = null;
+    recommendations.value = [];
+    feedbackHistory.value = [];
+    recentTracks.value = [];
+    tasteSummary.value = null;
+    importJobs.value = [];
+    activeImportJobId.value = null;
+    activeImportItems.value = [];
+    settings.value = null;
+    cacheStats.value = null;
+    activeView.value = "recommend";
+
+    if (transport.getHealth) {
+      try {
+        serverHealth.value = await transport.getHealth();
+      } catch {
+        // ignore
+      }
+    }
+    needsAccessLogin.value = true;
+    pushToast("info", "已退出当前账号");
+  }
+
   async function resubscribeEvents() {
     const transport = getTransport();
     unsubscribeEvents?.();
@@ -578,11 +1062,13 @@ export const useAppStore = defineStore("app", () => {
         try {
           const health = await transport.getHealth();
           serverHealth.value = health;
+          currentUser.value = health.current_user ?? null;
           shell.capabilities.supportsRemoteDesktopMode = health.remote_control_enabled;
           if (health.auth_required && !health.authenticated) {
             needsAccessLogin.value = true;
             return;
           }
+          needsAccessLogin.value = false;
         } catch (e) {
           handleError(e);
           return;
@@ -622,6 +1108,9 @@ export const useAppStore = defineStore("app", () => {
     pipLyricActive,
     actionSheetTrack,
     serverHealth,
+    currentUser,
+    isMultiUserMode,
+    isServerAdmin,
     needsAccessLogin,
     playerMode,
     lanServerStatus,
@@ -636,9 +1125,32 @@ export const useAppStore = defineStore("app", () => {
     feedbackHistory,
     rankingTracks,
     rankingRid,
+    searchDraft,
+    committedSearchQuery,
     searchQuery,
     searchMusicOnly,
+    searchMode,
+    activeSearchMode,
+    searchScope,
+    searchTid,
+    searchSort,
+    searchVersion,
+    searchPage,
+    searchHasMore,
+    searchTotalEstimate,
+    searchResponse,
+    searchItems,
+    searchLocalMatches,
+    searchArtistCard,
+    searchDegrade,
+    searchError,
     searchResults,
+    searchSuggestions,
+    loadingSuggest,
+    searchHistory,
+    sourcePicker,
+    expandedMultiP,
+    pendingImportInput,
     recentTracks,
     tasteSummary,
     importJobs,
@@ -648,6 +1160,7 @@ export const useAppStore = defineStore("app", () => {
     audioDevices,
     cacheStats,
     loadingSearch,
+    loadingMoreSearch,
     loadingRecs,
     loadingRanking,
     toasts,
@@ -661,6 +1174,15 @@ export const useAppStore = defineStore("app", () => {
     refreshRecommendations,
     refreshRanking,
     runSearch,
+    loadMoreSearch,
+    fetchSearchSuggestions,
+    addSearchHistory,
+    removeSearchHistory,
+    clearSearchHistory,
+    playSearchItem,
+    openSourcePicker,
+    selectPinnedSource,
+    toggleExpandMultiP,
     openPlaylist,
     refreshImportJobs,
     selectImportJob,
@@ -668,6 +1190,11 @@ export const useAppStore = defineStore("app", () => {
     toggleDesktopLyric,
     switchPlayerMode,
     loginWithPassword,
+    setupAdminAccount,
+    loginAccount,
+    registerAccount,
+    changeAccountPassword,
+    logoutAccount,
     init,
   };
 });

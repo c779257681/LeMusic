@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import {
   ArrowLeftRight,
   Play,
@@ -15,6 +15,16 @@ import { formatMs } from "../utils/format";
 
 const store = useAppStore();
 const sourceInput = ref("");
+
+function consumePendingImport() {
+  if (store.pendingImportInput.trim()) {
+    sourceInput.value = store.pendingImportInput.trim();
+    store.pendingImportInput = "";
+  }
+}
+
+onMounted(consumePendingImport);
+watch(() => store.pendingImportInput, consumePendingImport);
 const customName = ref("");
 const allowCovers = ref(false);
 const preferOfficial = ref(true);

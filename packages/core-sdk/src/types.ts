@@ -232,6 +232,135 @@ export interface PlayerSnapshot {
   current_lyric_line: string | null;
 }
 
+export type SearchMode = "music_catalog" | "bili_direct";
+export type SearchScope = "all" | "music_zone" | "all_zones" | "local";
+export type SearchSort = "smart" | "play_count" | "latest" | "favorites";
+export type SearchVersionFilter = "all" | "original_only" | "live" | "cover" | "instrumental";
+export type SearchIntent =
+  | "keyword"
+  | "bili_video"
+  | "bili_fav"
+  | "bili_space"
+  | "external_playlist_hint"
+  | "local_library";
+export type QueryKind =
+  | "artist_query"
+  | "artist_and_song"
+  | "song_or_general"
+  | "ugc_explicit"
+  | "direct_resource";
+export type TitleConfidence = "catalog_verified" | "parsed_high" | "parsed_low" | "raw_fallback";
+export type SourceBindStatus = "ready" | "lazy_pending";
+export type VersionTag =
+  | "official_mv"
+  | "live"
+  | "cover"
+  | "ai_cover"
+  | "instrumental"
+  | "remix"
+  | "compilation"
+  | "multi_part";
+
+export interface ArtistCard {
+  name: string;
+  aliases: string[];
+  avatar_url: string | null;
+  local_track_count: number;
+  catalog_track_count: number | null;
+}
+
+export interface SearchRequest {
+  query: string;
+  mode?: SearchMode | null;
+  scope?: SearchScope;
+  tid?: number | null;
+  sort?: SearchSort;
+  version?: SearchVersionFilter;
+  page?: number;
+  page_size?: number;
+}
+
+export interface SearchResultItem {
+  track: Track;
+  work_key: string | null;
+  source_status: SourceBindStatus;
+  title_confidence: TitleConfidence;
+  artist_reliable: boolean;
+  uploader: string;
+  uploader_mid: number;
+  is_verified_label: boolean;
+  play_count: number;
+  tid: number;
+  part_count: number | null;
+  version_tags: VersionTag[];
+  in_library: boolean;
+  rank_score: number;
+  badges: string[];
+  alternatives: SearchResultItem[];
+}
+
+export interface SearchDegradeInfo {
+  reason: string;
+  message: string;
+  retry_after_sec: number | null;
+  fallback_to_local: boolean;
+}
+
+export interface SearchResponse {
+  query: string;
+  normalized_query: string;
+  mode: SearchMode;
+  intent: SearchIntent;
+  query_kind: QueryKind;
+  scope: SearchScope;
+  sort: SearchSort;
+  page: number;
+  page_size: number;
+  total_estimate: number | null;
+  has_more: boolean;
+  artist_card: ArtistCard | null;
+  local_matches: SearchResultItem[];
+  items: SearchResultItem[];
+  highlight_part: number | null;
+  collection_title: string | null;
+  collection_ref: string | null;
+  external_platform: string | null;
+  suggest_expand_all_zones: boolean;
+  degrade: SearchDegradeInfo | null;
+}
+
+export interface ResolveSourceRequest {
+  work_key: string;
+  title: string;
+  artist: string;
+  album?: string | null;
+  reference_duration_ms?: number | null;
+  allow_covers?: boolean;
+  force_refresh?: boolean;
+}
+
+export interface ResolveSourceResponse {
+  work_key: string;
+  confidence: "high" | "medium" | "none" | string;
+  selected: Track | null;
+  candidates: SearchResultItem[];
+}
+
+export interface PinSourceRequest {
+  work_key: string;
+  title: string;
+  artist: string;
+  album?: string | null;
+  track: Track;
+}
+
+export interface SearchSuggestion {
+  kind: "artist" | "local_track" | "keyword" | "intent_link" | string;
+  text: string;
+  subtext: string | null;
+  track: Track | null;
+}
+
 export interface AppSettings {
   quality_preference: QualityPreference;
   loudness_norm_enabled: boolean;
@@ -245,6 +374,7 @@ export interface AppSettings {
   accent_color: string;
   eq: EqSettings;
   byok_audd_token: string | null;
+  use_catalog_search?: boolean;
 }
 
 export interface CacheStats {
@@ -273,6 +403,29 @@ export interface PlaybackReport {
   event_type: PlayEventType;
 }
 
+export type UserRole = "admin" | "member";
+
+export interface UserProfile {
+  id: string;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  created_at: number;
+  last_login_at: number | null;
+  disabled: boolean;
+}
+
+export interface InviteCodeInfo {
+  code: string;
+  note: string;
+  created_by: string;
+  created_at: number;
+  expires_at: number | null;
+  max_uses: number;
+  used_count: number;
+  revoked: boolean;
+}
+
 export interface ServerHealth {
   ok: boolean;
   version: string;
@@ -280,6 +433,11 @@ export interface ServerHealth {
   remote_control_enabled: boolean;
   auth_required: boolean;
   authenticated: boolean;
+  auth_mode?: "accounts" | "password" | "none" | string;
+  needs_setup?: boolean;
+  setup_requires_password?: boolean;
+  registration_mode?: "invite_only" | "open" | "closed" | string;
+  current_user?: UserProfile | null;
 }
 
 export interface LanServerStatus {

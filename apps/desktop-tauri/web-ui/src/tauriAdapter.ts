@@ -13,6 +13,7 @@ import type {
   ImportJob,
   ImportJobItem,
   LanServerStatus,
+  PinSourceRequest,
   PlaybackReport,
   PlayerSnapshot,
   Playlist,
@@ -23,6 +24,11 @@ import type {
   QualityTier,
   RecommendationFeedbackEntry,
   RecommendationItem,
+  ResolveSourceRequest,
+  ResolveSourceResponse,
+  SearchRequest,
+  SearchResponse,
+  SearchSuggestion,
   ShellAdapter,
   ShellCapabilities,
   TasteProfileSummary,
@@ -53,6 +59,21 @@ export class TauriTransport implements CoreTransport {
   }
   searchOrParse(input: string, musicOnly: boolean, order: string, page: number) {
     return invoke<Track[]>("search_or_parse", { input, musicOnly, order, page });
+  }
+  searchMusic(req: SearchRequest) {
+    return invoke<SearchResponse>("search_music", { req });
+  }
+  searchSuggest(q: string) {
+    return invoke<SearchSuggestion[]>("search_suggest", { q });
+  }
+  resolveSearchSource(req: ResolveSourceRequest) {
+    return invoke<ResolveSourceResponse>("resolve_search_source", { req });
+  }
+  pinSearchSource(req: PinSourceRequest) {
+    return invoke<Track>("pin_search_source", { req });
+  }
+  expandVideoTracks(bvid: string) {
+    return invoke<Track[]>("expand_video_tracks", { bvid });
   }
   getDailyRecommendations(count: number, seedBvid?: string | null) {
     return invoke<RecommendationItem[]>("get_daily_recommendations", {

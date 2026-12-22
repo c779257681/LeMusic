@@ -13,13 +13,13 @@ import {
   FolderHeart,
   Trash2,
   Settings,
-  Search,
 } from "lucide-vue-next";
 import { useAppStore } from "@lemusic/app-state";
 import type { Track } from "@lemusic/core-sdk";
 import TrackList from "./TrackList.vue";
 import ImportWorkbench from "./ImportWorkbench.vue";
 import SettingsView from "./SettingsView.vue";
+import SearchView from "./SearchView.vue";
 
 const store = useAppStore();
 const newPlaylistName = ref("");
@@ -392,59 +392,8 @@ function playAll(tracks: Track[]) {
     </div>
   </div>
 
-  <!-- VIEW 4: Search Results -->
-  <div v-else-if="store.activeView === 'search'" class="space-y-4">
-    <!-- Mobile dedicated search box -->
-    <div class="flex md:hidden items-center gap-2 px-3.5 py-2 rounded-full bg-[var(--lm-surface)] border border-[var(--lm-border)] focus-within:border-[var(--lm-accent)]">
-      <Search class="w-4 h-4 text-[var(--lm-text-muted)] shrink-0" />
-      <input
-        v-model="store.searchQuery"
-        @keyup.enter="store.runSearch()"
-        placeholder="搜索歌曲、歌手或粘贴 BV 号..."
-        class="w-full bg-transparent text-sm text-[var(--lm-text)] placeholder:text-[var(--lm-text-muted)] outline-none"
-      />
-      <button
-        @click="store.runSearch()"
-        class="px-3 py-1 rounded-full bg-[var(--lm-accent)] text-white text-xs font-semibold shrink-0"
-      >
-        搜索
-      </button>
-    </div>
-
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="min-w-0">
-        <h2 class="text-lg md:text-xl font-bold text-[var(--lm-text)] truncate">
-          {{ store.searchQuery ? `搜索：“${store.searchQuery}”` : "搜索音乐" }}
-        </h2>
-        <p class="text-xs text-[var(--lm-text-muted)] mt-0.5">
-          共找到 {{ store.searchResults.length }} 条（支持直接粘贴多 P 视频 BV 号与收藏夹链接）
-        </p>
-      </div>
-      <div class="flex items-center gap-3">
-        <label class="flex items-center gap-1.5 text-xs text-[var(--lm-text-secondary)] cursor-pointer">
-          <input
-            type="checkbox"
-            v-model="store.searchMusicOnly"
-            @change="store.runSearch()"
-            class="accent-[var(--lm-accent)]"
-          />
-          仅音乐区
-        </label>
-        <button
-          v-if="store.searchResults.length"
-          @click="playAll(store.searchResults)"
-          class="px-4 py-1.5 rounded-full bg-[var(--lm-accent)] text-white text-xs font-semibold flex items-center gap-1 cursor-pointer"
-        >
-          <Play class="w-3.5 h-3.5 fill-current" /> 播放全部
-        </button>
-      </div>
-    </div>
-
-    <div v-if="store.loadingSearch" class="py-14 text-center text-xs text-[var(--lm-text-muted)]">
-      正在搜索曲目...
-    </div>
-    <TrackList v-else :tracks="store.searchResults" />
-  </div>
+  <!-- VIEW 4: Dual-Track Search View -->
+  <SearchView v-else-if="store.activeView === 'search'" />
 
   <!-- VIEW 5: Playlist Detail -->
   <div

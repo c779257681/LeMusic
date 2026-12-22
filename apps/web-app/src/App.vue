@@ -32,6 +32,8 @@ import {
   TrackActionSheet,
   QrLoginModal,
   AccessLoginModal,
+  SearchBarDropdown,
+  SourcePickerModal,
 } from "@lemusic/ui-shared";
 import { useWebUrlRouter } from "./router";
 
@@ -315,15 +317,7 @@ function toggleOutputMode() {
             >
               <ChevronRight class="w-4 h-4" />
             </button>
-            <div class="flex-1 flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[var(--lm-surface)] border border-transparent focus-within:border-[var(--lm-accent)] transition-colors">
-              <Search class="w-4 h-4 text-[var(--lm-text-muted)] shrink-0" />
-              <input
-                v-model="store.searchQuery"
-                @keyup.enter="store.runSearch()"
-                placeholder="搜索歌曲、歌手或粘贴链接..."
-                class="w-full bg-transparent text-xs text-[var(--lm-text)] placeholder:text-[var(--lm-text-muted)] outline-none"
-              />
-            </div>
+            <SearchBarDropdown />
           </div>
 
           <!-- Right Actions (No desktop - □ × chrome!) -->
@@ -345,21 +339,34 @@ function toggleOutputMode() {
             </button>
 
             <button
-              @click="store.authState.status === 'logged_in' ? (store.activeView = 'settings') : (store.showQrModal = true)"
+              @click="
+                store.currentUser || store.authState.status === 'logged_in'
+                  ? (store.activeView = 'settings')
+                  : (store.showQrModal = true)
+              "
               class="flex items-center gap-1.5 px-2 py-1 rounded-full hover:bg-[var(--lm-surface-hover)] transition-colors cursor-pointer"
-              title="账号设置"
+              title="账号与音源设置"
             >
-              <div class="w-6 h-6 rounded-full overflow-hidden bg-[var(--lm-accent-soft)] flex items-center justify-center text-[var(--lm-accent)]">
+              <div class="w-6 h-6 rounded-full overflow-hidden bg-[var(--lm-accent-soft)] flex items-center justify-center text-[var(--lm-accent)] text-xs font-bold">
                 <img
                   v-if="store.authState.status === 'logged_in' && store.authState.user.face"
                   :src="store.resolveCover(store.authState.user.face)"
                   class="w-full h-full object-cover"
                   referrerpolicy="no-referrer"
                 />
+                <span v-else-if="store.currentUser">
+                  {{ store.currentUser.display_name.slice(0, 1).toUpperCase() }}
+                </span>
                 <User v-else class="w-3.5 h-3.5" />
               </div>
-              <span class="hidden sm:inline text-xs font-medium text-[var(--lm-text)] max-w-[100px] truncate">
-                {{ store.authState.status === "logged_in" ? store.authState.user.uname : "扫码登录" }}
+              <span class="hidden sm:inline text-xs font-medium text-[var(--lm-text)] max-w-[110px] truncate">
+                {{
+                  store.currentUser
+                    ? store.currentUser.display_name
+                    : store.authState.status === "logged_in"
+                      ? store.authState.user.uname
+                      : "扫码登录"
+                }}
               </span>
               <span
                 v-if="store.authState.status === 'logged_in' && store.authState.user.vip_status === 1"
@@ -445,6 +452,7 @@ function toggleOutputMode() {
     <QueueAndAiDrawer />
     <ImmersivePlayer />
     <TrackActionSheet />
+    <SourcePickerModal />
     <QrLoginModal />
     <AccessLoginModal />
   </div>

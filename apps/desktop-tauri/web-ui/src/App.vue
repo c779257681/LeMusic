@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted } from "vue";
 import {
-  Search,
   Sparkles,
   Disc,
   Heart,
@@ -28,6 +27,8 @@ import {
   QueueAndAiDrawer,
   ImmersivePlayer,
   QrLoginModal,
+  SearchBarDropdown,
+  SourcePickerModal,
 } from "@lemusic/ui-shared";
 
 const store = useAppStore();
@@ -246,16 +247,8 @@ function toggleTheme() {
           class="h-14 px-6 shrink-0 flex items-center justify-between gap-4 border-b border-[var(--lm-border)]/70"
           data-tauri-drag-region
         >
-          <div class="flex items-center gap-3 flex-1 max-w-md">
-            <div class="flex-1 flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[var(--lm-surface)] border border-transparent focus-within:border-[var(--lm-accent)] transition-colors">
-              <Search class="w-4 h-4 text-[var(--lm-text-muted)] shrink-0" />
-              <input
-                v-model="store.searchQuery"
-                @keyup.enter="store.runSearch()"
-                placeholder="搜索歌曲、歌手或粘贴链接..."
-                class="w-full bg-transparent text-xs text-[var(--lm-text)] placeholder:text-[var(--lm-text-muted)] outline-none"
-              />
-            </div>
+          <div class="flex items-center gap-3 flex-1 max-w-md min-w-0">
+            <SearchBarDropdown />
           </div>
 
           <div class="flex items-center gap-2.5 shrink-0">
@@ -337,6 +330,7 @@ function toggleTheme() {
     <PlayerBar />
     <QueueAndAiDrawer />
     <ImmersivePlayer />
+    <SourcePickerModal />
     <QrLoginModal />
   </div>
 </template>

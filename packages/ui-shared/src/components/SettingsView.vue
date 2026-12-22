@@ -7,12 +7,21 @@ import {
   Trash2,
   LogOut,
   Shield,
+  ShieldCheck,
   Wifi,
   MonitorSpeaker,
   Smartphone,
+  Users,
+  KeyRound,
+  Copy,
+  Check,
+  Plus,
+  Ban,
+  CheckCircle2,
+  User as UserIcon,
 } from "lucide-vue-next";
 import { getShell, getTransport, useAppStore } from "@lemusic/app-state";
-import type { AppSettings } from "@lemusic/core-sdk";
+import type { AppSettings, InviteCodeInfo, UserProfile, UserRole } from "@lemusic/core-sdk";
 import { formatBytes } from "../utils/format";
 
 const store = useAppStore();
@@ -21,6 +30,30 @@ const localSettings = ref<AppSettings | null>(null);
 const lanPort = ref(19730);
 const lanPassword = ref("");
 const lanBusy = ref(false);
+
+// Self-service password change
+const showPwForm = ref(false);
+const curPw = ref("");
+const newPw = ref("");
+const confirmPw = ref("");
+const pwBusy = ref(false);
+
+// Admin panel state
+const adminUsers = ref<UserProfile[]>([]);
+const adminInvites = ref<InviteCodeInfo[]>([]);
+const loadingAdmin = ref(false);
+const inviteNote = ref("");
+const inviteMaxUses = ref(1);
+const inviteExpireHours = ref<number>(168);
+const copiedCode = ref<string | null>(null);
+
+const showNewUserForm = ref(false);
+const newUserName = ref("");
+const newUserDisplay = ref("");
+const newUserPass = ref("");
+const newUserRole = ref<UserRole>("member");
+const resetTargetId = ref<string | null>(null);
+const resetPasswordVal = ref("");
 
 const EQ_LABELS = ["31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz"];
 const EQ_PRESETS: Record<string, number[]> = {
@@ -36,7 +69,184 @@ onMounted(async () => {
   if (store.settings) {
     localSettings.value = JSON.parse(JSON.stringify(store.settings));
   }
+  if (store.isMultiUserMode && store.isServerAdmin) {
+    await refreshAdminData();
+  }
 });
+
+async function refreshAdminData() {
+  const t = getTransport();
+  if (!t.adminListUsers || !t.adminListInvites) return;
+  loadingAdmin.value = true;
+  try {
+    const [users, invites] = await Promise.all([t.adminListUsers(), t.adminListInvites()]);
+    adminUsers.value = users;
+    adminInvites.value = invites;
+  } catch (e) {
+    store.pushToast("error", e instanceof Error ? e.message : String(e));
+  } finally {
+    loadingAdmin.value = false;
+  }
+}
+
+async function submitChangePassword() {
+  if (!curPw.value || newPw.value.length < 6) {
+    store.pushToast("warning", "请填写当前密码，且新密码不少于 6 位");
+    return;
+  }
+  if (newPw.value !== confirmPw.value) {
+    store.pushToast("warning", "两次输入的新密码不一致");
+    return;
+  }
+  pwBusy.value = true;
+  try {
+    await store.changeAccountPassword(curPw.value, newPw.value);
+    curPw.value = "";
+    newPw.value = "";
+    confirmPw.value = "";
+    showPwForm.value = false;
+  } catch (e) {
+    store.pushToast("error", e instanceof Error ? e.message : String(e));
+  } finally {
+    pwBusy.value = false;
+  }
+}
+
+async function createInvite() {
+  const t = getTransport();
+  if (!t.adminCreateInvite) return;
+  try {
+    const created = await t.adminCreateInvite({
+      note: inviteNote.value.trim(),
+      max_uses: inviteMaxUses.value,
+      expires_in_hours: inviteExpireHours.value > 0 ? inviteExpireHours.value : null,
+    });
+    inviteNote.value = "";
+    adminInvites.value.unshift(created);
+    await copyInvite(created.code);
+    store.pushToast("success", `已生成邀请码 ${created.code} 并复制到剪贴板`);
+  } catch (e) {
+    store.pushToast("error", e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function copyInvite(code: string) {
+  try {
+    await navigator.clipboard.writeText(code);
+    copiedCode.value = code;
+    window.setTimeout(() => {
+      if (copiedCode.value === code) copiedCode.value = null;
+    }, 1800);
+  } catch {
+    store.pushToast("info", `邀请码：${code}`);
+  }
+}
+
+async function revokeInvite(code: string) {
+  const t = getTransport();
+  if (!t.adminRevokeInvite) return;
+  try {
+    await t.adminRevokeInvite(code);
+    await refreshAdminData();
+    store.pushToast("info", `已撤销邀请码 ${code}`);
+  } catch (e) {
+    store.pushToast("error", e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function createAdminUser() {
+  const t = getTransport();
+  if (!t.adminCreateUser) return;
+  if (!newUserName.value.trim() || newUserPass.value.length < 6) {
+    store.pushToast("warning", "请输入用户名，且初始密码不少于 6 位");
+    return;
+  }
+  try {
+    await t.adminCreateUser({
+      username: newUserName.value.trim(),
+      display_name: newUserDisplay.value.trim() || undefined,
+      password: newUserPass.value,
+      role: newUserRole.value,
+    });
+    newUserName.value = "";
+    newUserDisplay.value = "";
+    newUserPass.value = "";
+    newUserRole.value = "member";
+    showNewUserForm.value = false;
+    await refreshAdminData();
+    store.pushToast("success", "成员账号已创建");
+  } catch (e) {
+    store.pushToast("error", e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function toggleDisableUser(u: UserProfile) {
+  const t = getTransport();
+  if (!t.adminUpdateUser) return;
+  try {
+    await t.adminUpdateUser(u.id, { disabled: !u.disabled });
+    await refreshAdminData();
+    store.pushToast("info", u.disabled ? `已恢复账号 ${u.username}` : `已禁用账号 ${u.username}`);
+  } catch (e) {
+    store.pushToast("error", e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function toggleUserRole(u: UserProfile) {
+  const t = getTransport();
+  if (!t.adminUpdateUser) return;
+  const nextRole: UserRole = u.role === "admin" ? "member" : "admin";
+  try {
+    await t.adminUpdateUser(u.id, { role: nextRole });
+    await refreshAdminData();
+    store.pushToast("success", `已将 ${u.username} 设为${nextRole === "admin" ? "管理员" : "普通成员"}`);
+  } catch (e) {
+    store.pushToast("error", e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function submitResetUserPassword(u: UserProfile) {
+  const t = getTransport();
+  if (!t.adminUpdateUser) return;
+  if (resetPasswordVal.value.length < 6) {
+    store.pushToast("warning", "新密码长度至少 6 位");
+    return;
+  }
+  try {
+    await t.adminUpdateUser(u.id, { new_password: resetPasswordVal.value });
+    resetTargetId.value = null;
+    resetPasswordVal.value = "";
+    store.pushToast("success", `已重置 ${u.username} 的登录密码`);
+  } catch (e) {
+    store.pushToast("error", e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function deleteUser(u: UserProfile) {
+  const t = getTransport();
+  if (!t.adminDeleteUser) return;
+  if (!window.confirm(`确定删除成员「${u.display_name} (@${u.username})」吗？其个人歌单和播放记录将被永久清除。`)) {
+    return;
+  }
+  try {
+    await t.adminDeleteUser(u.id);
+    await refreshAdminData();
+    store.pushToast("info", `已删除账号 ${u.username}`);
+  } catch (e) {
+    store.pushToast("error", e instanceof Error ? e.message : String(e));
+  }
+}
+
+function formatDate(ts: number | null): string {
+  if (!ts) return "从未登录";
+  const d = new Date(ts * 1000);
+  return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+function isInviteExpired(inv: InviteCodeInfo): boolean {
+  if (!inv.expires_at) return false;
+  return Date.now() / 1000 > inv.expires_at;
+}
 
 async function saveSettings() {
   if (!localSettings.value) return;
@@ -83,13 +293,13 @@ async function toggleLanServer() {
   try {
     if (store.lanServerStatus?.running && shell.stopLanServer) {
       store.lanServerStatus = await shell.stopLanServer();
-      store.pushToast("info", "已关闭局域网网页伴侣服务");
+      store.pushToast("info", "已关闭局域网伴侣服务");
     } else if (shell.startLanServer) {
       store.lanServerStatus = await shell.startLanServer(
         lanPort.value,
         lanPassword.value.trim() || null
       );
-      store.pushToast("success", "局域网网页伴侣服务已启动，手机浏览器可直接访问");
+      store.pushToast("success", "局域网伴侣服务已启动，手机浏览器可直接访问");
     }
   } catch (e) {
     store.pushToast("error", String(e));
@@ -101,9 +311,91 @@ async function toggleLanServer() {
 
 <template>
   <div v-if="localSettings" class="space-y-6 max-w-4xl">
-    <h2 class="text-lg md:text-xl font-bold text-[var(--lm-text)]">音质引擎、多端连接与系统设置</h2>
+    <h2 class="text-lg md:text-xl font-bold text-[var(--lm-text)]">账号、音质与系统设置</h2>
 
-    <!-- Bilibili Account Card -->
+    <!-- Multi-user Server Account Card -->
+    <div
+      v-if="store.isMultiUserMode && store.currentUser"
+      class="p-4 rounded-2xl bg-[var(--lm-surface)] border border-[var(--lm-border)] space-y-3"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-4">
+        <div class="flex items-center gap-3 min-w-0">
+          <div class="w-11 h-11 rounded-full bg-gradient-to-br from-[#1ECE9A] to-[#0FB580] text-white flex items-center justify-center font-bold text-base shrink-0">
+            {{ store.currentUser.display_name.slice(0, 1).toUpperCase() }}
+          </div>
+          <div class="min-w-0">
+            <div class="text-sm font-bold text-[var(--lm-text)] flex flex-wrap items-center gap-2">
+              <span>{{ store.currentUser.display_name }}</span>
+              <span class="text-xs font-normal text-[var(--lm-text-muted)]">@{{ store.currentUser.username }}</span>
+              <span
+                class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
+                :class="
+                  store.currentUser.role === 'admin'
+                    ? 'bg-[var(--lm-accent-soft)] text-[var(--lm-accent)]'
+                    : 'bg-[var(--lm-main-bg)] text-[var(--lm-text-secondary)] border border-[var(--lm-border)]'
+                "
+              >
+                {{ store.currentUser.role === "admin" ? "管理员" : "成员" }}
+              </span>
+            </div>
+            <div class="text-xs text-[var(--lm-text-secondary)] mt-0.5">
+              个人歌单、收藏、播放记录与推荐模型已独立隔离存储
+            </div>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <button
+            @click="showPwForm = !showPwForm"
+            class="px-3.5 py-1.5 rounded-full border border-[var(--lm-border)] hover:border-[var(--lm-accent)] text-xs flex items-center gap-1.5 cursor-pointer text-[var(--lm-text)]"
+          >
+            <KeyRound class="w-3.5 h-3.5" /> 修改密码
+          </button>
+          <button
+            @click="store.logoutAccount()"
+            class="px-3.5 py-1.5 rounded-full border border-[var(--lm-border)] hover:border-rose-500 hover:text-rose-500 text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            <LogOut class="w-3.5 h-3.5" /> 退出账号
+          </button>
+        </div>
+      </div>
+
+      <form
+        v-if="showPwForm"
+        @submit.prevent="submitChangePassword"
+        class="pt-3 border-t border-[var(--lm-border)] grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs"
+      >
+        <input
+          v-model="curPw"
+          type="password"
+          placeholder="当前密码"
+          class="px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+        />
+        <input
+          v-model="newPw"
+          type="password"
+          placeholder="新密码（至少 6 位）"
+          class="px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+        />
+        <div class="flex gap-2">
+          <input
+            v-model="confirmPw"
+            type="password"
+            placeholder="确认新密码"
+            class="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+          />
+          <button
+            type="submit"
+            :disabled="pwBusy"
+            class="px-3.5 py-2 rounded-xl bg-[var(--lm-accent)] hover:bg-[var(--lm-accent-hover)] text-white font-semibold shrink-0 cursor-pointer disabled:opacity-60"
+          >
+            保存
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Audio Source Account Card (Per-user isolated binding with default anonymous fallback) -->
     <div class="p-4 rounded-2xl bg-[var(--lm-surface)] border border-[var(--lm-border)] flex flex-wrap items-center justify-between gap-4">
       <div class="flex items-center gap-3 min-w-0">
         <div class="w-11 h-11 rounded-full overflow-hidden bg-[var(--lm-accent-soft)] flex items-center justify-center text-[var(--lm-accent)] font-bold shrink-0">
@@ -126,15 +418,15 @@ async function toggleLanServer() {
                 {{ store.authState.user.vip_label || "大会员 · Hi-Res" }}
               </span>
             </template>
-            <template v-else>未登录账号（游客模式）</template>
+            <template v-else>音源未绑定（当前使用默认通道）</template>
           </div>
           <div class="text-xs text-[var(--lm-text-secondary)] mt-0.5">
             {{
               store.authState.status === "logged_in"
                 ? shell.capabilities.hostKind === "desktop-tauri"
-                  ? "凭据已加密保存于 Windows 凭据管理器，已开启高音质与私密收藏夹同步"
-                  : "凭据已由 Rust 核心经 AES-256-GCM 加密保存，浏览器端零暴露"
-                : "扫码登录可稳定解锁 192K 高品质，大会员账号自动解锁 Hi-Res 无损 FLAC"
+                  ? "凭据已加密保存于本机凭据管理器，已开启高音质与个人收藏夹同步"
+                  : "凭据仅归当前账号所有，经 AES-256-GCM 加密保存在服务端，与其他成员完全隔离"
+                : "未绑定时可直接使用默认通道播放；扫码绑定个人音源账号可同步收藏夹并解锁更高音质"
             }}
           </div>
         </div>
@@ -145,18 +437,247 @@ async function toggleLanServer() {
         @click="store.dispatch({ type: 'logout_bili' })"
         class="px-3.5 py-1.5 rounded-full border border-[var(--lm-border)] hover:border-rose-500 hover:text-rose-500 text-xs flex items-center gap-1 cursor-pointer"
       >
-        <LogOut class="w-3.5 h-3.5" /> 退出登录
+        <LogOut class="w-3.5 h-3.5" /> 解绑音源
       </button>
       <button
         v-else
         @click="store.showQrModal = true"
         class="px-4 py-1.5 rounded-full bg-[var(--lm-accent)] hover:bg-[var(--lm-accent-hover)] text-white text-xs font-semibold cursor-pointer"
       >
-        立即扫码登录
+        扫码绑定音源
       </button>
     </div>
 
-    <!-- Desktop-Only: Embedded LAN Web Companion Host -->
+    <!-- Admin-Only: Member & Invite Management -->
+    <div
+      v-if="store.isMultiUserMode && store.isServerAdmin"
+      class="p-4 rounded-2xl bg-[var(--lm-surface)] border border-[var(--lm-border)] space-y-5"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="text-sm font-bold text-[var(--lm-text)] flex items-center gap-2">
+          <Users class="w-4 h-4 text-[var(--lm-accent)]" />
+          成员与邀请码管理
+        </div>
+        <button
+          @click="showNewUserForm = !showNewUserForm"
+          class="px-3 py-1.5 rounded-full bg-[var(--lm-accent)] hover:bg-[var(--lm-accent-hover)] text-white text-xs font-semibold flex items-center gap-1 cursor-pointer"
+        >
+          <Plus class="w-3.5 h-3.5" /> 新建成员
+        </button>
+      </div>
+
+      <!-- Direct create user form -->
+      <form
+        v-if="showNewUserForm"
+        @submit.prevent="createAdminUser"
+        class="p-3 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs"
+      >
+        <input
+          v-model="newUserName"
+          type="text"
+          placeholder="用户名（英文/数字）"
+          class="px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+        />
+        <input
+          v-model="newUserDisplay"
+          type="text"
+          placeholder="昵称（可选）"
+          class="px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+        />
+        <input
+          v-model="newUserPass"
+          type="password"
+          placeholder="初始密码（>=6位）"
+          class="px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+        />
+        <select
+          v-model="newUserRole"
+          class="px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+        >
+          <option value="member">普通成员</option>
+          <option value="admin">管理员</option>
+        </select>
+        <button
+          type="submit"
+          class="px-3 py-2 rounded-lg bg-[var(--lm-accent)] hover:bg-[var(--lm-accent-hover)] text-white font-semibold cursor-pointer"
+        >
+          确认创建
+        </button>
+      </form>
+
+      <!-- Invite Code Generator -->
+      <div class="space-y-2.5">
+        <div class="text-xs font-semibold text-[var(--lm-text-secondary)]">邀请码（防陌生人注册）</div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <input
+            v-model="inviteNote"
+            type="text"
+            placeholder="备注（如：给家人 / 朋友）"
+            class="flex-1 min-w-[140px] px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+          />
+          <select
+            v-model.number="inviteMaxUses"
+            class="px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+          >
+            <option :value="1">限用 1 次</option>
+            <option :value="5">限用 5 次</option>
+            <option :value="0">不限次数</option>
+          </select>
+          <select
+            v-model.number="inviteExpireHours"
+            class="px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+          >
+            <option :value="24">24 小时有效</option>
+            <option :value="168">7 天有效</option>
+            <option :value="0">长期有效</option>
+          </select>
+          <button
+            @click="createInvite"
+            class="px-4 py-2 rounded-xl bg-[var(--lm-accent)] hover:bg-[var(--lm-accent-hover)] text-white font-semibold cursor-pointer"
+          >
+            生成邀请码
+          </button>
+        </div>
+
+        <div v-if="adminInvites.length > 0" class="space-y-1.5 pt-1">
+          <div
+            v-for="inv in adminInvites"
+            :key="inv.code"
+            class="px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] flex flex-wrap items-center justify-between gap-2 text-xs"
+            :class="{ 'opacity-50': inv.revoked || isInviteExpired(inv) || (inv.max_uses > 0 && inv.used_count >= inv.max_uses) }"
+          >
+            <div class="flex flex-wrap items-center gap-2 min-w-0">
+              <code class="font-mono font-bold text-[var(--lm-text)]">{{ inv.code }}</code>
+              <span v-if="inv.note" class="text-[var(--lm-text-secondary)] truncate max-w-[160px]">{{ inv.note }}</span>
+              <span class="text-[11px] text-[var(--lm-text-muted)]">
+                已用 {{ inv.used_count }}/{{ inv.max_uses === 0 ? "∞" : inv.max_uses }}
+              </span>
+              <span v-if="inv.revoked" class="text-[10px] text-rose-500">已撤销</span>
+              <span v-else-if="isInviteExpired(inv)" class="text-[10px] text-amber-500">已过期</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button
+                v-if="!inv.revoked"
+                @click="copyInvite(inv.code)"
+                class="px-2.5 py-1 rounded-lg border border-[var(--lm-border)] hover:border-[var(--lm-accent)] flex items-center gap-1 cursor-pointer"
+              >
+                <Check v-if="copiedCode === inv.code" class="w-3 h-3 text-[var(--lm-accent)]" />
+                <Copy v-else class="w-3 h-3" />
+                {{ copiedCode === inv.code ? "已复制" : "复制" }}
+              </button>
+              <button
+                v-if="!inv.revoked"
+                @click="revokeInvite(inv.code)"
+                class="px-2.5 py-1 rounded-lg text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+              >
+                撤销
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Member List -->
+      <div class="space-y-2">
+        <div class="text-xs font-semibold text-[var(--lm-text-secondary)]">
+          已有成员（{{ adminUsers.length }}）
+        </div>
+        <div v-if="loadingAdmin && adminUsers.length === 0" class="text-xs text-[var(--lm-text-muted)] py-2">
+          正在加载成员列表...
+        </div>
+        <div v-else class="space-y-2">
+          <div
+            v-for="u in adminUsers"
+            :key="u.id"
+            class="p-3 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] space-y-2 text-xs"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <div class="w-8 h-8 rounded-full bg-[var(--lm-accent-soft)] text-[var(--lm-accent)] flex items-center justify-center font-bold shrink-0">
+                  <ShieldCheck v-if="u.role === 'admin'" class="w-4 h-4" />
+                  <UserIcon v-else class="w-4 h-4" />
+                </div>
+                <div class="min-w-0">
+                  <div class="font-semibold text-[var(--lm-text)] flex flex-wrap items-center gap-1.5">
+                    <span>{{ u.display_name }}</span>
+                    <span class="font-normal text-[var(--lm-text-muted)]">@{{ u.username }}</span>
+                    <span
+                      v-if="u.disabled"
+                      class="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-500 text-[10px]"
+                    >
+                      已禁用
+                    </span>
+                    <span
+                      v-else-if="u.id === store.currentUser?.id"
+                      class="px-1.5 py-0.5 rounded bg-[var(--lm-accent-soft)] text-[var(--lm-accent)] text-[10px]"
+                    >
+                      当前账号
+                    </span>
+                  </div>
+                  <div class="text-[11px] text-[var(--lm-text-muted)]">
+                    {{ u.role === "admin" ? "管理员" : "成员" }} · 最近登录：{{ formatDate(u.last_login_at) }}
+                  </div>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  @click="resetTargetId = resetTargetId === u.id ? null : u.id; resetPasswordVal = ''"
+                  class="px-2.5 py-1 rounded-lg border border-[var(--lm-border)] hover:border-[var(--lm-accent)] cursor-pointer"
+                >
+                  重置密码
+                </button>
+                <button
+                  v-if="u.id !== store.currentUser?.id"
+                  @click="toggleUserRole(u)"
+                  class="px-2.5 py-1 rounded-lg border border-[var(--lm-border)] hover:border-[var(--lm-accent)] cursor-pointer"
+                >
+                  {{ u.role === "admin" ? "降为成员" : "设为管理员" }}
+                </button>
+                <button
+                  v-if="u.id !== store.currentUser?.id"
+                  @click="toggleDisableUser(u)"
+                  class="px-2.5 py-1 rounded-lg border border-[var(--lm-border)] flex items-center gap-1 cursor-pointer"
+                  :class="u.disabled ? 'text-[var(--lm-accent)] hover:border-[var(--lm-accent)]' : 'text-amber-500 hover:border-amber-500'"
+                >
+                  <CheckCircle2 v-if="u.disabled" class="w-3 h-3" />
+                  <Ban v-else class="w-3 h-3" />
+                  {{ u.disabled ? "启用" : "禁用" }}
+                </button>
+                <button
+                  v-if="u.id !== store.currentUser?.id"
+                  @click="deleteUser(u)"
+                  class="px-2.5 py-1 rounded-lg text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+
+            <form
+              v-if="resetTargetId === u.id"
+              @submit.prevent="submitResetUserPassword(u)"
+              class="pt-2 border-t border-[var(--lm-border)] flex items-center gap-2"
+            >
+              <input
+                v-model="resetPasswordVal"
+                type="password"
+                placeholder="输入新的登录密码（至少 6 位）"
+                class="flex-1 px-3 py-1.5 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+              />
+              <button
+                type="submit"
+                class="px-3 py-1.5 rounded-lg bg-[var(--lm-accent)] text-white font-semibold cursor-pointer"
+              >
+                确认重置
+              </button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Desktop-Only: Embedded LAN Companion Host -->
     <div
       v-if="shell.capabilities.supportsLanServerHost"
       class="p-4 rounded-2xl bg-[var(--lm-surface)] border border-[var(--lm-border)] space-y-3"
@@ -164,7 +685,7 @@ async function toggleLanServer() {
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="text-sm font-bold text-[var(--lm-text)] flex items-center gap-2">
           <Wifi class="w-4 h-4 text-[var(--lm-accent)]" />
-          局域网网页伴侣（手机 / 平板 / 副机浏览器直连）
+          局域网伴侣服务（手机 / 平板 / 副机浏览器直连）
         </div>
         <button
           @click="toggleLanServer"
@@ -176,11 +697,11 @@ async function toggleLanServer() {
               : 'bg-[var(--lm-accent)] hover:bg-[var(--lm-accent-hover)] text-white'
           "
         >
-          {{ store.lanServerStatus?.running ? "停止局域网服务" : "开启局域网网页服务" }}
+          {{ store.lanServerStatus?.running ? "停止局域网服务" : "开启局域网服务" }}
         </button>
       </div>
       <p class="text-xs text-[var(--lm-text-secondary)]">
-        开启后，同一 Wi-Fi 下的手机或电脑浏览器可直接打开 LeMusic 网页端，共享本机曲库与歌单，支持<strong>手机本机流式播放</strong>或<strong>无线遥控本机 WASAPI 音箱</strong>。
+        开启后，同一 Wi-Fi 下的手机或电脑浏览器可直接打开 LeMusic，共享本机曲库与歌单，支持<strong>手机本机流式播放</strong>或<strong>无线遥控本机 WASAPI 音箱</strong>。
       </p>
       <div v-if="!store.lanServerStatus?.running" class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
         <label class="space-y-1">
@@ -213,7 +734,7 @@ async function toggleLanServer() {
       </div>
     </div>
 
-    <!-- Web-Only: Output Playback Mode Switcher -->
+    <!-- Output Playback Mode Switcher -->
     <div
       v-if="shell.capabilities.supportsRemoteDesktopMode"
       class="p-4 rounded-2xl bg-[var(--lm-surface)] border border-[var(--lm-border)] space-y-3"
@@ -374,7 +895,11 @@ async function toggleLanServer() {
       <div class="space-y-1 min-w-0">
         <div class="text-sm font-bold text-[var(--lm-text)] flex items-center gap-2">
           <HardDrive class="w-4 h-4 text-[var(--lm-accent)] shrink-0" />
-          音频磁盘缓存（{{ store.cacheStats.is_portable ? "便携/容器卷" : "标准模式" }}）
+          {{
+            store.isMultiUserMode
+              ? "服务端共享音频缓存（所有成员自动复用）"
+              : `音频磁盘缓存（${store.cacheStats.is_portable ? "便携/容器卷" : "标准模式"}）`
+          }}
         </div>
         <div class="text-xs text-[var(--lm-text-secondary)]">
           已缓存 {{ store.cacheStats.entry_count }} 首 · 占用
@@ -391,9 +916,10 @@ async function toggleLanServer() {
           @click="exportBackup"
           class="px-3.5 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] hover:border-[var(--lm-accent)] text-xs flex items-center gap-1.5 cursor-pointer"
         >
-          <Download class="w-3.5 h-3.5" /> 导出 JSON 备份
+          <Download class="w-3.5 h-3.5" /> 导出我的备份
         </button>
         <button
+          v-if="!store.isMultiUserMode || store.isServerAdmin"
           @click="clearCache"
           class="px-3.5 py-2 rounded-xl bg-rose-500/10 text-rose-500 hover:bg-rose-500/20 text-xs flex items-center gap-1.5 cursor-pointer"
         >

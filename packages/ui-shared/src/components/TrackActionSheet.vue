@@ -10,6 +10,7 @@ import {
   Trash2,
   ThumbsDown,
   ThumbsUp,
+  Shuffle,
 } from "lucide-vue-next";
 import { getShell, useAppStore } from "@lemusic/app-state";
 
@@ -118,6 +119,23 @@ function addToPlaylist(playlistId: string) {
           class="w-full flex items-center gap-3 px-3 py-3 rounded-xl hover:bg-[var(--lm-surface-hover)] text-sm text-[var(--lm-text)]"
         >
           <Sparkles class="w-4 h-4 text-[var(--lm-accent)]" /> 触发 AI 音乐识别与歌词匹配
+        </button>
+        <button
+          @click="
+            store.openSourcePicker({
+              workKey: entry.track.source_id.startsWith('work:')
+                ? entry.track.source_id.slice(5)
+                : `${entry.track.artist}::${entry.track.title}`,
+              title: entry.track.title,
+              artist: entry.track.artist,
+              album: entry.track.album,
+              durationMs: entry.track.total_dur_ms > 0 ? entry.track.total_dur_ms : null,
+            });
+            close();
+          "
+          class="w-full flex items-center gap-3 px-3 py-3 rounded-xl hover:bg-[var(--lm-surface-hover)] text-sm text-[var(--lm-text)]"
+        >
+          <Shuffle class="w-4 h-4 text-[var(--lm-accent)]" /> 切换音源版本（Top 5 候选）
         </button>
         <button
           v-if="entry.track.bvid"

@@ -9,4 +9,7 @@ export { default as RecommendationFeedback } from "./components/RecommendationFe
 export { default as SettingsView } from "./components/SettingsView.vue";
 export { default as AccessLoginModal } from "./components/AccessLoginModal.vue";
 export { default as MainContentViews } from "./components/MainContentViews.vue";
+export { default as SearchBarDropdown } from "./components/SearchBarDropdown.vue";
+export { default as SearchView } from "./components/SearchView.vue";
+export { default as SourcePickerModal } from "./components/SourcePickerModal.vue";
 export * from "./utils/format";

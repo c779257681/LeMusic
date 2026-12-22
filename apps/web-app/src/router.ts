@@ -1,8 +1,16 @@
 import { watch } from "vue";
 import type { MainView } from "@lemusic/app-state";
 import { useAppStore } from "@lemusic/app-state";
+import type { SearchMode, SearchScope, SearchSort } from "@lemusic/core-sdk";
 
-function viewToUrl(view: MainView, playlistId: string, searchQuery: string): string {
+function viewToUrl(
+  view: MainView,
+  playlistId: string,
+  committedQuery: string,
+  mode: SearchMode,
+  scope: SearchScope,
+  sort: SearchSort
+): string {
   switch (view) {
     case "recommend":
       return "/";
@@ -10,10 +18,15 @@ function viewToUrl(view: MainView, playlistId: string, searchQuery: string): str
       return "/music-hall";
     case "library":
       return "/library";
-    case "search":
-      return searchQuery.trim()
-        ? `/search?q=${encodeURIComponent(searchQuery.trim())}`
-        : "/search";
+    case "search": {
+      const q = committedQuery.trim();
+      if (!q) return "/search";
+      const qs = new URLSearchParams({ q });
+      if (mode === "bili_direct") qs.set("mode", mode);
+      if (scope !== "all") qs.set("scope", scope);
+      if (sort !== "smart") qs.set("sort", sort);
+      return `/search?${qs.toString()}`;
+    }
     case "playlist":
       return `/playlist/${encodeURIComponent(playlistId || "system:liked")}`;
     case "recent":
@@ -41,9 +54,31 @@ export function useWebUrlRouter() {
         store.activeView = "library";
       } else if (path === "/search") {
         const q = params.get("q") || "";
+        const rawMode = params.get("mode");
+        const mode: SearchMode | null =
+          rawMode === "music_catalog" || rawMode === "bili_direct" ? rawMode : null;
+        const rawScope = params.get("scope");
+        const scope: SearchScope =
+          rawScope === "music_zone" || rawScope === "all_zones" || rawScope === "local"
+            ? rawScope
+            : "all";
+        const rawSort = params.get("sort");
+        const sort: SearchSort =
+          rawSort === "play_count" || rawSort === "latest" || rawSort === "favorites"
+            ? rawSort
+            : "smart";
+
         store.activeView = "search";
-        if (q && q !== store.searchQuery) {
-          await store.runSearch(q);
+        if (q) {
+          const sameState =
+            q === store.committedSearchQuery &&
+            (mode === null || mode === store.activeSearchMode) &&
+            scope === store.searchScope &&
+            sort === store.searchSort &&
+            store.searchItems.length > 0;
+          if (!sameState) {
+            await store.runSearch({ query: q, mode, scope, sort, switchView: false });
+          }
         }
       } else if (path.startsWith("/playlist/")) {
         const id = decodeURIComponent(path.slice("/playlist/".length));
@@ -67,7 +102,14 @@ export function useWebUrlRouter() {
 
   function pushCurrentRoute() {
     if (syncingFromLocation) return;
-    const target = viewToUrl(store.activeView, store.activePlaylistId, store.searchQuery);
+    const target = viewToUrl(
+      store.activeView,
+      store.activePlaylistId,
+      store.committedSearchQuery,
+      store.activeSearchMode,
+      store.searchScope,
+      store.searchSort
+    );
     const current = window.location.pathname + window.location.search;
     if (target !== current) {
       window.history.pushState({ view: store.activeView }, "", target);
@@ -76,6 +118,11 @@ export function useWebUrlRouter() {
 
   function onPopState() {
     // Dismiss mobile overlays layer-by-layer on hardware Back press
+    if (store.sourcePicker) {
+      store.sourcePicker = null;
+      pushCurrentRoute();
+      return;
+    }
     if (store.actionSheetTrack) {
       store.actionSheetTrack = null;
       pushCurrentRoute();
@@ -94,8 +141,17 @@ export function useWebUrlRouter() {
     void applyLocation();
   }
 
+  // Strictly watch committedSearchQuery (NEVER searchDraft!) so typing never pollutes browser history
   watch(
-    () => [store.activeView, store.activePlaylistId, store.searchQuery] as const,
+    () =>
+      [
+        store.activeView,
+        store.activePlaylistId,
+        store.committedSearchQuery,
+        store.activeSearchMode,
+        store.searchScope,
+        store.searchSort,
+      ] as const,
     () => pushCurrentRoute()
   );
 

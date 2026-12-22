@@ -10,6 +10,8 @@ import type {
   CoreEvent,
   ImportJob,
   ImportJobItem,
+  InviteCodeInfo,
+  PinSourceRequest,
   PlaybackReport,
   PlayerSnapshot,
   Playlist,
@@ -20,9 +22,16 @@ import type {
   QualityTier,
   RecommendationFeedbackEntry,
   RecommendationItem,
+  ResolveSourceRequest,
+  ResolveSourceResponse,
+  SearchRequest,
+  SearchResponse,
+  SearchSuggestion,
   ServerHealth,
   TasteProfileSummary,
   Track,
+  UserProfile,
+  UserRole,
 } from "./types";
 
 const EMPTY_SNAPSHOT: PlayerSnapshot = {
@@ -73,16 +82,16 @@ export class HttpWsTransport implements CoreTransport {
       credentials: "same-origin",
     });
 
-    if (res.status === 401) {
-      throw new AuthRequiredError("需要验证访问口令");
-    }
     if (!res.ok) {
-      let msg = `请求失败 (HTTP ${res.status})`;
+      let msg = res.status === 401 ? "请先登录账号" : `请求失败 (HTTP ${res.status})`;
       try {
         const err = await res.json();
         if (err?.message) msg = err.message;
       } catch {
         // ignore parse failure
+      }
+      if (res.status === 401) {
+        throw new AuthRequiredError(msg);
       }
       throw new Error(msg);
     }
@@ -105,6 +114,117 @@ export class HttpWsTransport implements CoreTransport {
 
   async logoutSession(): Promise<void> {
     await this.request("/api/v1/session/logout", { method: "POST" });
+  }
+
+  async setupAdminAccount(req: {
+    username: string;
+    display_name?: string;
+    password: string;
+    setup_password?: string;
+  }): Promise<UserProfile> {
+    const res = await this.request<{ authenticated: boolean; user: UserProfile }>(
+      "/api/v1/accounts/setup",
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
+    return res.user;
+  }
+
+  async loginAccount(username: string, password: string): Promise<UserProfile> {
+    const res = await this.request<{ authenticated: boolean; user: UserProfile }>(
+      "/api/v1/accounts/login",
+      {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      }
+    );
+    return res.user;
+  }
+
+  async registerAccount(req: {
+    username: string;
+    display_name?: string;
+    password: string;
+    invite_code?: string;
+  }): Promise<UserProfile> {
+    const res = await this.request<{ authenticated: boolean; user: UserProfile }>(
+      "/api/v1/accounts/register",
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
+    return res.user;
+  }
+
+  async changeAccountPassword(currentPassword: string, newPassword: string): Promise<void> {
+    await this.request("/api/v1/accounts/password", {
+      method: "POST",
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    });
+  }
+
+  adminListUsers(): Promise<UserProfile[]> {
+    return this.request<UserProfile[]>("/api/v1/admin/users");
+  }
+
+  adminCreateUser(req: {
+    username: string;
+    display_name?: string;
+    password: string;
+    role?: UserRole;
+  }): Promise<UserProfile> {
+    return this.request<UserProfile>("/api/v1/admin/users", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  adminUpdateUser(
+    userId: string,
+    patch: {
+      display_name?: string;
+      role?: UserRole;
+      disabled?: boolean;
+      new_password?: string;
+    }
+  ): Promise<UserProfile> {
+    return this.request<UserProfile>(`/api/v1/admin/users/${encodeURIComponent(userId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async adminDeleteUser(userId: string): Promise<void> {
+    await this.request(`/api/v1/admin/users/${encodeURIComponent(userId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  adminListInvites(): Promise<InviteCodeInfo[]> {
+    return this.request<InviteCodeInfo[]>("/api/v1/admin/invites");
+  }
+
+  adminCreateInvite(req: {
+    note?: string;
+    max_uses?: number;
+    expires_in_hours?: number | null;
+  }): Promise<InviteCodeInfo> {
+    return this.request<InviteCodeInfo>("/api/v1/admin/invites", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async adminRevokeInvite(code: string): Promise<void> {
+    await this.request(`/api/v1/admin/invites/${encodeURIComponent(code)}`, {
+      method: "DELETE",
+    });
   }
 
   async dispatch(cmd: AppCommand): Promise<void> {
@@ -159,8 +279,44 @@ export class HttpWsTransport implements CoreTransport {
       music_only: String(musicOnly),
       order,
       page: String(page),
+      legacy: "1",
     });
     return this.request<Track[]>(`/api/v1/search?${qs.toString()}`);
+  }
+
+  searchMusic(req: SearchRequest, signal?: AbortSignal): Promise<SearchResponse> {
+    const qs = new URLSearchParams({ q: req.query });
+    if (req.mode) qs.set("mode", req.mode);
+    if (req.scope) qs.set("scope", req.scope);
+    if (req.tid != null) qs.set("tid", String(req.tid));
+    if (req.sort) qs.set("sort", req.sort);
+    if (req.version) qs.set("version", req.version);
+    if (req.page != null) qs.set("page", String(req.page));
+    if (req.page_size != null) qs.set("page_size", String(req.page_size));
+    return this.request<SearchResponse>(`/api/v1/search?${qs.toString()}`, { signal });
+  }
+
+  searchSuggest(q: string, signal?: AbortSignal): Promise<SearchSuggestion[]> {
+    const qs = new URLSearchParams({ q });
+    return this.request<SearchSuggestion[]>(`/api/v1/search/suggest?${qs.toString()}`, { signal });
+  }
+
+  resolveSearchSource(req: ResolveSourceRequest): Promise<ResolveSourceResponse> {
+    return this.request<ResolveSourceResponse>("/api/v1/search/resolve-source", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  pinSearchSource(req: PinSourceRequest): Promise<Track> {
+    return this.request<Track>("/api/v1/search/pin-source", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  expandVideoTracks(bvid: string): Promise<Track[]> {
+    return this.request<Track[]>(`/api/v1/videos/${encodeURIComponent(bvid)}/tracks`);
   }
 
   getDailyRecommendations(
