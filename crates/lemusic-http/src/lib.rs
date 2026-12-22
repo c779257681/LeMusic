@@ -1,5 +1,7 @@
+pub mod accounts;
 pub mod auth;
 pub mod range;
+pub mod tenant;
 pub mod ws;
 
 use std::collections::HashMap;
@@ -16,7 +18,9 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use lemusic_core::LeMusicCore;
 use lemusic_domain::{
-    AppCommand, DomainError, PlaybackReport, QualityTier, ServerHealth, Track,
+    AppCommand, DomainError, PinSourceRequest, PlaybackReport, QualityTier, ResolveSourceRequest,
+    SearchMode, SearchRequest, SearchScope, SearchSort, SearchVersionFilter, ServerHealth, Track,
+    UserProfile, UserRole,
 };
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
@@ -26,6 +30,7 @@ use tokio::sync::oneshot;
 
 use crate::auth::{check_csrf, SessionAuth};
 use crate::range::{empty_body, full_body, serve_audio_file_range, HttpBody};
+pub use crate::tenant::{MultiUserRuntime, RegistrationMode};
 
 #[derive(Debug, Clone)]
 pub struct HttpServerConfig {
@@ -67,17 +72,43 @@ impl Drop for HttpServerHandle {
     }
 }
 
+enum CoreBackend {
+    Single(Arc<LeMusicCore>),
+    Multi(Arc<MultiUserRuntime>),
+}
+
 struct GatewayState {
-    core: Arc<LeMusicCore>,
+    backend: CoreBackend,
     config: HttpServerConfig,
     auth: SessionAuth,
     dist_canonical: Option<PathBuf>,
 }
 
-/// Start the reusable Rust HTTP + WebSocket + 206 Range gateway.
-/// Used by both standalone `apps/web-server` and optional Desktop LAN Companion in `apps/desktop-tauri`.
+/// Start the reusable Rust HTTP + WebSocket + 206 Range gateway in single-core mode.
+/// Used by Desktop LAN Companion (`apps/desktop-tauri`) and legacy single-password deployments.
 pub async fn start_server(
     core: Arc<LeMusicCore>,
+    config: HttpServerConfig,
+) -> Result<HttpServerHandle, std::io::Error> {
+    let auth = SessionAuth::new(config.access_password.clone());
+    start_gateway(CoreBackend::Single(core), auth, config).await
+}
+
+/// Start the gateway in multi-user account mode with isolated per-user DBs & shared audio disk cache.
+pub async fn start_multi_user_server(
+    runtime: Arc<MultiUserRuntime>,
+    config: HttpServerConfig,
+) -> Result<HttpServerHandle, std::io::Error> {
+    let auth = SessionAuth::new_for_accounts(
+        runtime.master_key_bytes(),
+        config.access_password.clone(),
+    );
+    start_gateway(CoreBackend::Multi(runtime), auth, config).await
+}
+
+async fn start_gateway(
+    backend: CoreBackend,
+    auth: SessionAuth,
     config: HttpServerConfig,
 ) -> Result<HttpServerHandle, std::io::Error> {
     let listener = TcpListener::bind(&config.bind_addr).await?;
@@ -88,8 +119,8 @@ pub async fn start_server(
         .and_then(|d| std::fs::canonicalize(d).ok());
 
     let state = Arc::new(GatewayState {
-        core,
-        auth: SessionAuth::new(config.access_password.clone()),
+        backend,
+        auth,
         config,
         dist_canonical,
     });
@@ -224,6 +255,78 @@ struct LoginReq {
 }
 
 #[derive(Deserialize)]
+struct AccountSetupReq {
+    username: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    password: String,
+    #[serde(default)]
+    setup_password: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AccountLoginReq {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct AccountRegisterReq {
+    username: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    password: String,
+    #[serde(default)]
+    invite_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
+#[derive(Deserialize)]
+struct AdminCreateUserReq {
+    username: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    password: String,
+    #[serde(default = "default_member_role")]
+    role: UserRole,
+}
+
+#[derive(Deserialize)]
+struct AdminUpdateUserReq {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    role: Option<UserRole>,
+    #[serde(default)]
+    disabled: Option<bool>,
+    #[serde(default)]
+    new_password: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateInviteReq {
+    #[serde(default)]
+    note: String,
+    #[serde(default = "default_invite_max_uses")]
+    max_uses: u32,
+    #[serde(default)]
+    expires_in_hours: Option<u64>,
+}
+
+fn default_member_role() -> UserRole {
+    UserRole::Member
+}
+
+fn default_invite_max_uses() -> u32 {
+    1
+}
+
+#[derive(Deserialize)]
 struct QrPollReq {
     qrcode_key: String,
 }
@@ -280,6 +383,30 @@ fn is_local_playback_command(cmd: &AppCommand) -> bool {
     )
 }
 
+fn resolve_current_account(
+    state: &GatewayState,
+    headers: &http::HeaderMap,
+    query_token: Option<&str>,
+) -> Option<UserProfile> {
+    let CoreBackend::Multi(ref rt) = state.backend else {
+        return None;
+    };
+    let tok = state.auth.extract_token(headers, query_token)?;
+    let (user_id, token_ver) = state.auth.verify_account_token(&tok)?;
+    let rec = rt.accounts().get_user_by_id(&user_id).ok().flatten()?;
+    if rec.profile.disabled || rec.token_version != token_ver {
+        return None;
+    }
+    Some(rec.profile)
+}
+
+fn with_session_cookie(mut resp: Response<HttpBody>, cookie: String) -> Response<HttpBody> {
+    if let Ok(hv) = http::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(SET_COOKIE, hv);
+    }
+    resp
+}
+
 async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Response<HttpBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -291,16 +418,47 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
     }
 
     if path == "/api/v1/health" && method == Method::GET {
-        let authenticated = state
-            .auth
-            .is_request_authenticated(req.headers(), query.get("token").map(|s| s.as_str()));
-        let health = ServerHealth {
-            ok: true,
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            mode: state.config.mode.clone(),
-            remote_control_enabled: state.config.remote_control_enabled,
-            auth_required: state.auth.is_required(),
-            authenticated,
+        let query_token = query.get("token").map(|s| s.as_str());
+        let health = match &state.backend {
+            CoreBackend::Single(_) => {
+                let authenticated = state
+                    .auth
+                    .is_request_authenticated(req.headers(), query_token);
+                ServerHealth {
+                    ok: true,
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    mode: state.config.mode.clone(),
+                    remote_control_enabled: state.config.remote_control_enabled,
+                    auth_required: state.auth.is_required(),
+                    authenticated,
+                    auth_mode: if state.auth.is_required() {
+                        "password".to_string()
+                    } else {
+                        "none".to_string()
+                    },
+                    needs_setup: false,
+                    setup_requires_password: false,
+                    registration_mode: "closed".to_string(),
+                    current_user: None,
+                }
+            }
+            CoreBackend::Multi(rt) => {
+                let current_user = resolve_current_account(&state, req.headers(), query_token);
+                let needs_setup = rt.accounts().count_users().unwrap_or(0) == 0;
+                ServerHealth {
+                    ok: true,
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    mode: state.config.mode.clone(),
+                    remote_control_enabled: state.config.remote_control_enabled,
+                    auth_required: true,
+                    authenticated: current_user.is_some(),
+                    auth_mode: "accounts".to_string(),
+                    needs_setup,
+                    setup_requires_password: state.auth.requires_setup_password(),
+                    registration_mode: rt.registration_mode().as_str().to_string(),
+                    current_user,
+                }
+            }
         };
         return json_response(StatusCode::OK, &health);
     }
@@ -313,10 +471,26 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
         return serve_static_asset(&state, &path, &method).await;
     }
 
-    // 3. Session login / logout
+    // 3. Public Session / Account Auth Endpoints
+    if path == "/api/v1/session/logout" && method == Method::POST {
+        if !check_csrf(req.headers()) {
+            return error_response(StatusCode::FORBIDDEN, "禁止跨站写入");
+        }
+        return with_session_cookie(
+            json_response(StatusCode::OK, &json!({ "authenticated": false })),
+            SessionAuth::make_clear_cookie(),
+        );
+    }
+
     if path == "/api/v1/session/login" && method == Method::POST {
         if !check_csrf(req.headers()) {
             return error_response(StatusCode::FORBIDDEN, "禁止跨站写入");
+        }
+        if state.auth.is_account_mode() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "当前服务端已开启多账户模式，请使用用户名和密码登录",
+            );
         }
         let body: LoginReq = match read_json_body(req, 4096).await {
             Ok(v) => v,
@@ -326,32 +500,135 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
             return error_response(StatusCode::UNAUTHORIZED, "访问口令错误");
         }
         let token = state.auth.issue_token();
-        let mut resp = json_response(StatusCode::OK, &json!({ "authenticated": true }));
-        if let Ok(hv) = http::HeaderValue::from_str(&state.auth.make_set_cookie(&token)) {
-            resp.headers_mut().append(SET_COOKIE, hv);
-        }
-        return resp;
+        return with_session_cookie(
+            json_response(StatusCode::OK, &json!({ "authenticated": true })),
+            state.auth.make_set_cookie(&token),
+        );
     }
 
-    if path == "/api/v1/session/logout" && method == Method::POST {
+    if path == "/api/v1/accounts/setup" && method == Method::POST {
         if !check_csrf(req.headers()) {
             return error_response(StatusCode::FORBIDDEN, "禁止跨站写入");
         }
-        let mut resp = json_response(StatusCode::OK, &json!({ "authenticated": false }));
-        if let Ok(hv) = http::HeaderValue::from_str(&SessionAuth::make_clear_cookie()) {
-            resp.headers_mut().append(SET_COOKIE, hv);
+        let CoreBackend::Multi(ref rt) = state.backend else {
+            return error_response(StatusCode::BAD_REQUEST, "当前模式不支持多用户账号初始化");
+        };
+        let body: AccountSetupReq = match read_json_body(req, 8192).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        if state.auth.requires_setup_password() {
+            let candidate = body.setup_password.as_deref().unwrap_or("");
+            if !state.auth.verify_password(candidate) {
+                return error_response(StatusCode::UNAUTHORIZED, "管理员部署口令不正确");
+            }
         }
-        return resp;
+        let rec = match rt.accounts().setup_first_admin(
+            &body.username,
+            body.display_name.as_deref(),
+            &body.password,
+        ) {
+            Ok(r) => r,
+            Err(e) => return domain_err_response(e),
+        };
+        rt.migrate_legacy_data_to_admin(&rec.profile.id);
+        let _ = rt.get_or_load_core(&rec.profile.id);
+        let token = state
+            .auth
+            .issue_account_token(&rec.profile.id, rec.token_version);
+        return with_session_cookie(
+            json_response(
+                StatusCode::OK,
+                &json!({ "authenticated": true, "user": rec.profile }),
+            ),
+            state.auth.make_set_cookie(&token),
+        );
     }
 
-    // 4. Enforce session auth when access_password is configured
-    let query_token = query.get("token").map(|s| s.as_str());
-    if !state
-        .auth
-        .is_request_authenticated(req.headers(), query_token)
-    {
-        return error_response(StatusCode::UNAUTHORIZED, "需要验证访问口令");
+    if path == "/api/v1/accounts/login" && method == Method::POST {
+        if !check_csrf(req.headers()) {
+            return error_response(StatusCode::FORBIDDEN, "禁止跨站写入");
+        }
+        let CoreBackend::Multi(ref rt) = state.backend else {
+            return error_response(StatusCode::BAD_REQUEST, "当前模式未开启多账户登录");
+        };
+        let body: AccountLoginReq = match read_json_body(req, 8192).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let rec = match rt.accounts().authenticate(&body.username, &body.password) {
+            Ok(r) => r,
+            Err(e) => return domain_err_response(e),
+        };
+        let _ = rt.get_or_load_core(&rec.profile.id);
+        let token = state
+            .auth
+            .issue_account_token(&rec.profile.id, rec.token_version);
+        return with_session_cookie(
+            json_response(
+                StatusCode::OK,
+                &json!({ "authenticated": true, "user": rec.profile }),
+            ),
+            state.auth.make_set_cookie(&token),
+        );
     }
+
+    if path == "/api/v1/accounts/register" && method == Method::POST {
+        if !check_csrf(req.headers()) {
+            return error_response(StatusCode::FORBIDDEN, "禁止跨站写入");
+        }
+        let CoreBackend::Multi(ref rt) = state.backend else {
+            return error_response(StatusCode::BAD_REQUEST, "当前模式未开启多账户注册");
+        };
+        if rt.registration_mode() == RegistrationMode::Closed {
+            return error_response(StatusCode::FORBIDDEN, "管理员已关闭自助注册，请联系管理员创建账号");
+        }
+        let body: AccountRegisterReq = match read_json_body(req, 8192).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let rec = match rt.accounts().register_member(
+            &body.username,
+            body.display_name.as_deref(),
+            &body.password,
+            body.invite_code.as_deref(),
+            rt.registration_mode() == RegistrationMode::Open,
+        ) {
+            Ok(r) => r,
+            Err(e) => return domain_err_response(e),
+        };
+        let _ = rt.get_or_load_core(&rec.profile.id);
+        let token = state
+            .auth
+            .issue_account_token(&rec.profile.id, rec.token_version);
+        return with_session_cookie(
+            json_response(
+                StatusCode::OK,
+                &json!({ "authenticated": true, "user": rec.profile }),
+            ),
+            state.auth.make_set_cookie(&token),
+        );
+    }
+
+    // 4. Enforce session authentication and resolve isolated LeMusicCore for this caller
+    let query_token = query.get("token").map(|s| s.as_str());
+    let (core, current_user): (Arc<LeMusicCore>, Option<UserProfile>) = match &state.backend {
+        CoreBackend::Single(c) => {
+            if !state.auth.is_request_authenticated(req.headers(), query_token) {
+                return error_response(StatusCode::UNAUTHORIZED, "需要验证访问口令");
+            }
+            (Arc::clone(c), None)
+        }
+        CoreBackend::Multi(rt) => {
+            let Some(user) = resolve_current_account(&state, req.headers(), query_token) else {
+                return error_response(StatusCode::UNAUTHORIZED, "请先登录账号");
+            };
+            match rt.get_or_load_core(&user.id) {
+                Ok(c) => (c, Some(user)),
+                Err(e) => return domain_err_response(e),
+            }
+        }
+    };
 
     // 5. Enforce CSRF guard on state-changing API routes
     let is_read = method == Method::GET || method == Method::HEAD;
@@ -359,19 +636,58 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
         return error_response(StatusCode::FORBIDDEN, "缺少安全校验头或禁止跨站写入");
     }
 
-    // 6. WebSocket CoreEvent stream
+    // 6. WebSocket CoreEvent stream (strictly scoped to the authenticated user's core!)
     if path == "/api/v1/ws" && method == Method::GET {
-        let want_remote = query.get("remote").map(|v| v == "1" || v == "true").unwrap_or(false)
+        let want_remote = query
+            .get("remote")
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false)
             && state.config.remote_control_enabled;
-        return ws::handle_ws_upgrade(req, Arc::clone(&state.core), want_remote);
+        return ws::handle_ws_upgrade(req, core, want_remote);
     }
 
-    // 7. REST API Routing (aligned with docs/多端架构设计文档.md Section 5.1)
+    // 7. REST API Routing
     let route = path.strip_prefix("/api/v1").unwrap_or("");
+
+    // 7a. Account Self-Service & Admin Management Routes (multi-user mode)
+    if let CoreBackend::Multi(ref rt) = state.backend {
+        if let Some(ref user) = current_user {
+            if route == "/accounts/me" && method == Method::GET {
+                return json_response(StatusCode::OK, user);
+            }
+            if route == "/accounts/password" && method == Method::POST {
+                let body: ChangePasswordReq = match read_json_body(req, 4096).await {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                return match rt.accounts().change_own_password(
+                    &user.id,
+                    &body.current_password,
+                    &body.new_password,
+                ) {
+                    Ok(next_tv) => {
+                        let token = state.auth.issue_account_token(&user.id, next_tv);
+                        with_session_cookie(
+                            json_response(StatusCode::OK, &json!({ "ok": true })),
+                            state.auth.make_set_cookie(&token),
+                        )
+                    }
+                    Err(e) => domain_err_response(e),
+                };
+            }
+            if route.starts_with("/admin/") {
+                if user.role != UserRole::Admin {
+                    return error_response(StatusCode::FORBIDDEN, "需要管理员权限");
+                }
+                return handle_admin_route(method, route, req, rt, user).await;
+            }
+        }
+    }
+
     match (method.clone(), route) {
         // ---- Bilibili Auth ----
-        (Method::GET, "/auth/state") => json_response(StatusCode::OK, &state.core.get_auth_state()),
-        (Method::POST, "/auth/qr/start") => match state.core.start_qr_login().await {
+        (Method::GET, "/auth/state") => json_response(StatusCode::OK, &core.get_auth_state()),
+        (Method::POST, "/auth/qr/start") => match core.start_qr_login().await {
             Ok(session) => json_response(StatusCode::OK, &session),
             Err(e) => domain_err_response(e),
         },
@@ -380,12 +696,12 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match state.core.poll_qr_login(&body.qrcode_key).await {
+            match core.poll_qr_login(&body.qrcode_key).await {
                 Ok(res) => json_response(StatusCode::OK, &res),
                 Err(e) => domain_err_response(e),
             }
         }
-        (Method::POST, "/auth/logout") => match state.core.execute(AppCommand::LogoutBili).await {
+        (Method::POST, "/auth/logout") => match core.execute(AppCommand::LogoutBili).await {
             Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
             Err(e) => domain_err_response(e),
         },
@@ -396,25 +712,110 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
             if q.trim().is_empty() || q.len() > 240 {
                 return error_response(StatusCode::BAD_REQUEST, "请提供有效的搜索关键词或链接");
             }
-            let music_only = query
-                .get("music_only")
-                .map(|v| v != "false" && v != "0")
-                .unwrap_or(true);
-            let order = query
-                .get("order")
-                .cloned()
-                .unwrap_or_else(|| "totalrank".to_string());
+            let mode = query.get("mode").and_then(|v| match v.as_str() {
+                "music_catalog" => Some(SearchMode::MusicCatalog),
+                "bili_direct" => Some(SearchMode::BiliDirect),
+                _ => None,
+            });
+            let scope = if let Some(s) = query.get("scope") {
+                match s.as_str() {
+                    "music_zone" => SearchScope::MusicZone,
+                    "all_zones" => SearchScope::AllZones,
+                    "local" => SearchScope::Local,
+                    _ => SearchScope::All,
+                }
+            } else if let Some(mo) = query.get("music_only") {
+                if mo == "false" || mo == "0" {
+                    SearchScope::AllZones
+                } else {
+                    SearchScope::MusicZone
+                }
+            } else {
+                SearchScope::All
+            };
+            let tid = query.get("tid").and_then(|v| v.parse::<u32>().ok());
+            let sort = match query
+                .get("sort")
+                .or_else(|| query.get("order"))
+                .map(|s| s.as_str())
+                .unwrap_or("smart")
+            {
+                "play_count" | "click" => SearchSort::PlayCount,
+                "latest" | "pubdate" => SearchSort::Latest,
+                "favorites" | "stow" => SearchSort::Favorites,
+                _ => SearchSort::Smart,
+            };
+            let version = match query.get("version").map(|s| s.as_str()).unwrap_or("all") {
+                "original_only" => SearchVersionFilter::OriginalOnly,
+                "live" => SearchVersionFilter::Live,
+                "cover" => SearchVersionFilter::Cover,
+                "instrumental" => SearchVersionFilter::Instrumental,
+                _ => SearchVersionFilter::All,
+            };
             let page = query
                 .get("page")
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(1)
                 .clamp(1, 50);
-            match state
-                .core
-                .search_or_parse_input(&q, music_only, &order, page)
-                .await
-            {
-                Ok(tracks) => json_response(StatusCode::OK, &tracks),
+            let page_size = query
+                .get("page_size")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(20)
+                .clamp(1, 50);
+
+            let req_obj = SearchRequest {
+                query: q,
+                mode,
+                scope,
+                tid,
+                sort,
+                version,
+                page,
+                page_size,
+            };
+            let legacy_flat = query
+                .get("legacy")
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(false);
+            match core.search(req_obj).await {
+                Ok(resp) => {
+                    if legacy_flat {
+                        let tracks: Vec<Track> = resp.items.into_iter().map(|i| i.track).collect();
+                        json_response(StatusCode::OK, &tracks)
+                    } else {
+                        json_response(StatusCode::OK, &resp)
+                    }
+                }
+                Err(e) => domain_err_response(e),
+            }
+        }
+        (Method::GET, "/search/suggest") => {
+            let q = query.get("q").cloned().unwrap_or_default();
+            if q.trim().is_empty() || q.len() > 120 {
+                return json_response(StatusCode::OK, &Vec::<serde_json::Value>::new());
+            }
+            match core.search_suggest(&q).await {
+                Ok(list) => json_response(StatusCode::OK, &list),
+                Err(e) => domain_err_response(e),
+            }
+        }
+        (Method::POST, "/search/resolve-source") => {
+            let body: ResolveSourceRequest = match read_json_body(req, 64 * 1024).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match core.resolve_search_source(body).await {
+                Ok(res) => json_response(StatusCode::OK, &res),
+                Err(e) => domain_err_response(e),
+            }
+        }
+        (Method::POST, "/search/pin-source") => {
+            let body: PinSourceRequest = match read_json_body(req, 256 * 1024).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match core.pin_search_source(body) {
+                Ok(track) => json_response(StatusCode::OK, &track),
                 Err(e) => domain_err_response(e),
             }
         }
@@ -423,7 +824,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                 .get("rid")
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(3);
-            match state.core.get_music_ranking(rid).await {
+            match core.get_music_ranking(rid).await {
                 Ok(tracks) => json_response(StatusCode::OK, &tracks),
                 Err(e) => domain_err_response(e),
             }
@@ -435,7 +836,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                 .unwrap_or(30)
                 .clamp(1, 60);
             let seed = query.get("seed_bvid").filter(|s| !s.is_empty()).map(|s| s.as_str());
-            match state.core.get_daily_recommendations(count, seed).await {
+            match core.get_daily_recommendations(count, seed).await {
                 Ok(recs) => json_response(StatusCode::OK, &recs),
                 Err(e) => domain_err_response(e),
             }
@@ -445,8 +846,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match state
-                .core
+            match core
                 .next_fm_tracks(body.count, body.seed_bvid.as_deref(), &body.exclude_ids)
                 .await
             {
@@ -455,14 +855,14 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
             }
         }
         (Method::GET, "/recommendations/feedback") => {
-            match state.core.list_recommendation_feedback() {
+            match core.list_recommendation_feedback() {
                 Ok(list) => json_response(StatusCode::OK, &list),
                 Err(e) => domain_err_response(e),
             }
         }
 
         // ---- Library, Playlists, Taste & Bilibili Favs ----
-        (Method::GET, "/playlists") => match state.core.get_playlists() {
+        (Method::GET, "/playlists") => match core.get_playlists() {
             Ok(list) => json_response(StatusCode::OK, &list),
             Err(e) => domain_err_response(e),
         },
@@ -472,35 +872,35 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(100)
                 .clamp(1, 300);
-            match state.core.get_recent_tracks(limit) {
+            match core.get_recent_tracks(limit) {
                 Ok(tracks) => json_response(StatusCode::OK, &tracks),
                 Err(e) => domain_err_response(e),
             }
         }
-        (Method::GET, "/taste") => match state.core.get_taste_summary() {
+        (Method::GET, "/taste") => match core.get_taste_summary() {
             Ok(summary) => json_response(StatusCode::OK, &summary),
             Err(e) => domain_err_response(e),
         },
-        (Method::GET, "/bili/favs") => match state.core.list_bili_favs().await {
+        (Method::GET, "/bili/favs") => match core.list_bili_favs().await {
             Ok(favs) => json_response(StatusCode::OK, &favs),
             Err(e) => domain_err_response(e),
         },
 
         // ---- Imports, Settings, Cache, Backup ----
-        (Method::GET, "/imports") => match state.core.list_import_jobs() {
+        (Method::GET, "/imports") => match core.list_import_jobs() {
             Ok(jobs) => json_response(StatusCode::OK, &jobs),
             Err(e) => domain_err_response(e),
         },
-        (Method::GET, "/settings") => json_response(StatusCode::OK, &state.core.get_settings()),
-        (Method::GET, "/cache/stats") => match state.core.get_cache_stats() {
+        (Method::GET, "/settings") => json_response(StatusCode::OK, &core.get_settings()),
+        (Method::GET, "/cache/stats") => match core.get_cache_stats() {
             Ok(stats) => json_response(StatusCode::OK, &stats),
             Err(e) => domain_err_response(e),
         },
-        (Method::GET, "/audio-devices") => match state.core.list_audio_devices() {
+        (Method::GET, "/audio-devices") => match core.list_audio_devices() {
             Ok(devs) => json_response(StatusCode::OK, &devs),
             Err(e) => domain_err_response(e),
         },
-        (Method::GET, "/backup/export") => match state.core.export_backup_json() {
+        (Method::GET, "/backup/export") => match core.export_backup_json() {
             Ok(json_str) => with_security_headers(
                 Response::builder()
                     .status(StatusCode::OK)
@@ -524,7 +924,17 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                     "独立服务端不负责本机发声，请在网页播放器中通过 /api/v1/tracks/prepare 播放",
                 );
             }
-            match state.core.execute(cmd).await {
+            if matches!(cmd, AppCommand::ClearAudioCache) {
+                if let Some(ref u) = current_user {
+                    if u.role != UserRole::Admin {
+                        return error_response(
+                            StatusCode::FORBIDDEN,
+                            "共享音频缓存仅管理员可清空",
+                        );
+                    }
+                }
+            }
+            match core.execute(cmd).await {
                 Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
                 Err(e) => domain_err_response(e),
             }
@@ -536,8 +946,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match state
-                .core
+            match core
                 .prepare_track_audio(body.track, body.quality_override, body.allow_flac)
                 .await
             {
@@ -550,7 +959,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match state.core.record_external_playback_event(report) {
+            match core.record_external_playback_event(report) {
                 Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
                 Err(e) => domain_err_response(e),
             }
@@ -559,7 +968,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
             let Some(url) = query.get("url").filter(|s| !s.is_empty()) else {
                 return error_response(StatusCode::BAD_REQUEST, "缺少 url 参数");
             };
-            match state.core.proxy_bili_image(url).await {
+            match core.proxy_bili_image(url).await {
                 Ok((bytes, ct)) => with_security_headers(
                     Response::builder()
                         .status(StatusCode::OK)
@@ -577,7 +986,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
             if !state.config.remote_control_enabled {
                 return error_response(StatusCode::NOT_FOUND, "当前服务未开启桌面端遥控模式");
             }
-            json_response(StatusCode::OK, &state.core.get_snapshot())
+            json_response(StatusCode::OK, &core.get_snapshot())
         }
         (Method::POST, "/remote/command") => {
             if !state.config.remote_control_enabled {
@@ -587,14 +996,110 @@ async fn handle_request(req: Request<Incoming>, state: Arc<GatewayState>) -> Res
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match state.core.execute(cmd).await {
+            match core.execute(cmd).await {
                 Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
                 Err(e) => domain_err_response(e),
             }
         }
 
         // ---- Parameterized Routes ----
-        _ => handle_parameterized_route(method, route, req, &state).await,
+        _ => handle_parameterized_route(method, route, req, &core).await,
+    }
+}
+
+async fn handle_admin_route(
+    method: Method,
+    route: &str,
+    req: Request<Incoming>,
+    rt: &Arc<MultiUserRuntime>,
+    admin: &UserProfile,
+) -> Response<HttpBody> {
+    match (method.clone(), route) {
+        (Method::GET, "/admin/users") => match rt.accounts().list_users() {
+            Ok(users) => json_response(StatusCode::OK, &users),
+            Err(e) => domain_err_response(e),
+        },
+        (Method::POST, "/admin/users") => {
+            let body: AdminCreateUserReq = match read_json_body(req, 8192).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match rt.accounts().admin_create_user(
+                &body.username,
+                body.display_name.as_deref(),
+                &body.password,
+                body.role,
+            ) {
+                Ok(profile) => json_response(StatusCode::OK, &profile),
+                Err(e) => domain_err_response(e),
+            }
+        }
+        (Method::GET, "/admin/invites") => match rt.accounts().list_invites() {
+            Ok(list) => json_response(StatusCode::OK, &list),
+            Err(e) => domain_err_response(e),
+        },
+        (Method::POST, "/admin/invites") => {
+            let body: CreateInviteReq = match read_json_body(req, 4096).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match rt.accounts().create_invite(
+                &admin.username,
+                &body.note,
+                body.max_uses,
+                body.expires_in_hours,
+            ) {
+                Ok(invite) => json_response(StatusCode::OK, &invite),
+                Err(e) => domain_err_response(e),
+            }
+        }
+        _ => {
+            if let Some(raw_id) = route.strip_prefix("/admin/users/") {
+                if !raw_id.contains('/') {
+                    let user_id = percent_decode_str(raw_id).decode_utf8_lossy().to_string();
+                    if method == Method::PATCH {
+                        let body: AdminUpdateUserReq = match read_json_body(req, 8192).await {
+                            Ok(v) => v,
+                            Err(r) => return r,
+                        };
+                        return match rt.accounts().admin_update_user(
+                            &user_id,
+                            body.display_name.as_deref(),
+                            body.role,
+                            body.disabled,
+                            body.new_password.as_deref(),
+                        ) {
+                            Ok(profile) => {
+                                if profile.disabled {
+                                    rt.evict_core(&profile.id);
+                                }
+                                json_response(StatusCode::OK, &profile)
+                            }
+                            Err(e) => domain_err_response(e),
+                        };
+                    }
+                    if method == Method::DELETE {
+                        return match rt.accounts().admin_delete_user(&admin.id, &user_id) {
+                            Ok(()) => {
+                                rt.delete_user_data(&user_id);
+                                json_response(StatusCode::OK, &json!({ "ok": true }))
+                            }
+                            Err(e) => domain_err_response(e),
+                        };
+                    }
+                }
+            }
+            if let Some(raw_code) = route.strip_prefix("/admin/invites/") {
+                if !raw_code.contains('/') && method == Method::DELETE {
+                    let code = percent_decode_str(raw_code).decode_utf8_lossy().to_string();
+                    return match rt.accounts().revoke_invite(&code) {
+                        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+                        Err(e) => domain_err_response(e),
+                    };
+                }
+            }
+            error_response(StatusCode::NOT_FOUND, "管理接口不存在")
+        }
     }
 }
 
@@ -602,17 +1107,36 @@ async fn handle_parameterized_route(
     method: Method,
     route: &str,
     req: Request<Incoming>,
-    state: &Arc<GatewayState>,
+    core: &Arc<LeMusicCore>,
 ) -> Response<HttpBody> {
     // GET /api/v1/playlists/{id}
     if method == Method::GET {
         if let Some(raw_id) = route.strip_prefix("/playlists/") {
             if !raw_id.contains('/') {
                 let id = percent_decode_str(raw_id).decode_utf8_lossy().to_string();
-                return match state.core.get_playlist_detail(&id) {
+                return match core.get_playlist_detail(&id) {
                     Ok(detail) => json_response(StatusCode::OK, &detail),
                     Err(e) => domain_err_response(e),
                 };
+            }
+        }
+
+        // GET /api/v1/videos/{bvid}/tracks
+        if let Some(rest) = route.strip_prefix("/videos/") {
+            if let Some(raw_bvid) = rest.strip_suffix("/tracks") {
+                if !raw_bvid.contains('/') {
+                    let bvid = percent_decode_str(raw_bvid).decode_utf8_lossy().to_string();
+                    let valid = bvid.len() == 12
+                        && bvid.starts_with("BV")
+                        && bvid[2..].chars().all(|c| c.is_ascii_alphanumeric());
+                    if !valid {
+                        return error_response(StatusCode::BAD_REQUEST, "非法 BV 号格式");
+                    }
+                    return match core.expand_bili_video_tracks_hydrated(&bvid).await {
+                        Ok(tracks) => json_response(StatusCode::OK, &tracks),
+                        Err(e) => domain_err_response(e),
+                    };
+                }
             }
         }
 
@@ -620,7 +1144,7 @@ async fn handle_parameterized_route(
         if let Some(raw_id) = route.strip_prefix("/tracks/") {
             if !raw_id.contains('/') {
                 let id = percent_decode_str(raw_id).decode_utf8_lossy().to_string();
-                return match state.core.get_track(&id) {
+                return match core.get_track(&id) {
                     Ok(Some(track)) => json_response(StatusCode::OK, &track),
                     Ok(None) => error_response(StatusCode::NOT_FOUND, "曲目不存在"),
                     Err(e) => domain_err_response(e),
@@ -635,7 +1159,7 @@ async fn handle_parameterized_route(
                     let job_id = percent_decode_str(raw_job_id)
                         .decode_utf8_lossy()
                         .to_string();
-                    return match state.core.list_import_job_items(&job_id) {
+                    return match core.list_import_job_items(&job_id) {
                         Ok(items) => json_response(StatusCode::OK, &items),
                         Err(e) => domain_err_response(e),
                     };
@@ -654,7 +1178,7 @@ async fn handle_parameterized_route(
                 } else {
                     "audio/mp4"
                 };
-                match state.core.get_cached_audio_path(&cache_key) {
+                match core.get_cached_audio_path(&cache_key) {
                     Ok(Some(file_path)) => {
                         return match serve_audio_file_range(&file_path, mime, &method, req.headers())
                             .await
@@ -1065,6 +1589,291 @@ mod tests {
             .unwrap();
         assert!(wn > 2);
         assert_eq!(ws_buf[0] & 0x0F, 0x1); // Text frame
+
+        // 11. Search API: external playlist hint, local hydrated search, pin-source & invalid bvid guard
+        let ext_res: lemusic_domain::SearchResponse = client
+            .get(format!("{base}/api/v1/search?q=https%3A%2F%2Fmusic.163.com%2F%23%2Fplaylist%3Fid%3D12345"))
+            .header("cookie", &cookie_pair)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ext_res.intent, lemusic_domain::SearchIntent::ExternalPlaylistHint);
+        assert_eq!(ext_res.external_platform.as_deref(), Some("网易云音乐"));
+
+        let local_res: lemusic_domain::SearchResponse = client
+            .get(format!("{base}/api/v1/search?q=%E6%B5%8B%E8%AF%95%E5%8D%95%E6%9B%B2&scope=local"))
+            .header("cookie", &cookie_pair)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(local_res.intent, lemusic_domain::SearchIntent::LocalLibrary);
+        assert_eq!(local_res.items.len(), 1);
+        assert_eq!(local_res.items[0].track.title, "测试单曲");
+
+        let bad_bvid = client
+            .get(format!("{base}/api/v1/videos/notabvid/tracks"))
+            .header("cookie", &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_bvid.status(), 400);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_user_setup_legacy_migration_isolation_shared_cache_and_admin_controls() {
+        let dir = std::env::temp_dir().join(format!(
+            "lemusic-multi-user-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        // 0. Seed a legacy single-user DB at `<root>/lemusic.db` to prove seamless upgrade migration
+        {
+            let legacy_adapters =
+                create_server_adapters(Some(dir.clone()), Some("server-master-key")).unwrap();
+            let legacy_core = LeMusicCore::new(legacy_adapters).unwrap();
+            legacy_core
+                .execute(AppCommand::CreatePlaylist {
+                    name: "升级前旧歌单".into(),
+                    description: "legacy".into(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let runtime = MultiUserRuntime::new(
+            dir.clone(),
+            Some("server-master-key".into()),
+            RegistrationMode::InviteOnly,
+        )
+        .unwrap();
+
+        let mut handle = start_multi_user_server(
+            Arc::clone(&runtime),
+            HttpServerConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                dist_dir: None,
+                access_password: Some("deploy-guard-pass".into()),
+                mode: "server".into(),
+                remote_control_enabled: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let base = format!("http://{}", handle.local_addr);
+        let client = reqwest::Client::builder().build().unwrap();
+
+        // 1. Health reports accounts mode + needs_setup + setup_requires_password
+        let h: ServerHealth = client
+            .get(format!("{base}/api/v1/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h.auth_mode, "accounts");
+        assert!(h.needs_setup);
+        assert!(h.setup_requires_password);
+        assert!(!h.authenticated);
+        assert_eq!(h.registration_mode, "invite_only");
+
+        // 2. Setup rejected with wrong setup_password (401), succeeds with valid setup_password
+        let bad_setup = client
+            .post(format!("{base}/api/v1/accounts/setup"))
+            .header("x-lemusic", "1")
+            .json(&json!({
+                "username": "owner",
+                "display_name": "站长",
+                "password": "admin-password-1",
+                "setup_password": "wrong-guard-password"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_setup.status(), 401);
+
+        let setup_res = client
+            .post(format!("{base}/api/v1/accounts/setup"))
+            .header("x-lemusic", "1")
+            .json(&json!({
+                "username": "owner",
+                "display_name": "站长",
+                "password": "admin-password-1",
+                "setup_password": "deploy-guard-pass"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup_res.status(), 200);
+        let admin_cookie = setup_res
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Admin inherits the legacy playlist seamlessly!
+        let admin_playlists: Vec<lemusic_domain::Playlist> = client
+            .get(format!("{base}/api/v1/playlists"))
+            .header("cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(admin_playlists.iter().any(|p| p.name == "升级前旧歌单"));
+
+        // 3. Admin creates 1-use invite code; Member registers with it
+        let invite: lemusic_domain::InviteCodeInfo = client
+            .post(format!("{base}/api/v1/admin/invites"))
+            .header("cookie", &admin_cookie)
+            .header("x-lemusic", "1")
+            .json(&json!({ "note": "给朋友", "max_uses": 1 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let reg_res = client
+            .post(format!("{base}/api/v1/accounts/register"))
+            .header("x-lemusic", "1")
+            .json(&json!({
+                "username": "friend1",
+                "display_name": "小明",
+                "password": "friend-password-1",
+                "invite_code": invite.code
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg_res.status(), 200);
+        let member_cookie = reg_res
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let reg_body: Value = reg_res.json().await.unwrap();
+        let member_id = reg_body["user"]["id"].as_str().unwrap().to_string();
+
+        // 4. Per-user isolation: Member does NOT see Admin's legacy playlist, and creates own playlist
+        let member_playlists_before: Vec<lemusic_domain::Playlist> = client
+            .get(format!("{base}/api/v1/playlists"))
+            .header("cookie", &member_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!member_playlists_before.iter().any(|p| p.name == "升级前旧歌单"));
+
+        let _ = client
+            .post(format!("{base}/api/v1/commands"))
+            .header("cookie", &member_cookie)
+            .header("x-lemusic", "1")
+            .json(&AppCommand::CreatePlaylist {
+                name: "小明的私密歌单".into(),
+                description: "".into(),
+            })
+            .send()
+            .await
+            .unwrap();
+
+        let admin_playlists_after: Vec<lemusic_domain::Playlist> = client
+            .get(format!("{base}/api/v1/playlists"))
+            .header("cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!admin_playlists_after.iter().any(|p| p.name == "小明的私密歌单"));
+
+        // 5. Shared audio disk cache: Admin caches a track, Member streams 206 Partial Content immediately
+        let admin_profile: UserProfile = client
+            .get(format!("{base}/api/v1/accounts/me"))
+            .header("cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let admin_core = runtime.get_or_load_core(&admin_profile.id).unwrap();
+        admin_core
+            .cache_audio_bytes("BV1shared0001:200:30280", 30280, b"SHARED_AUDIO_STREAM_BYTES")
+            .unwrap();
+
+        let member_stream = client
+            .get(format!("{base}/api/v1/stream/BV1shared0001:200:30280"))
+            .header("cookie", &member_cookie)
+            .header("range", "bytes=0-5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_stream.status(), 206);
+        assert_eq!(member_stream.text().await.unwrap(), "SHARED");
+
+        // 6. RBAC enforcement: Member cannot access admin APIs or clear shared cache
+        let forbidden_admin = client
+            .get(format!("{base}/api/v1/admin/users"))
+            .header("cookie", &member_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden_admin.status(), 403);
+
+        let forbidden_clear = client
+            .post(format!("{base}/api/v1/commands"))
+            .header("cookie", &member_cookie)
+            .header("x-lemusic", "1")
+            .json(&AppCommand::ClearAudioCache)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden_clear.status(), 403);
+
+        // 7. Admin disables Member -> Member's active session cookie is immediately invalidated (401)
+        let disable_res = client
+            .patch(format!("{base}/api/v1/admin/users/{member_id}"))
+            .header("cookie", &admin_cookie)
+            .header("x-lemusic", "1")
+            .json(&json!({ "disabled": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disable_res.status(), 200);
+
+        let kicked = client
+            .get(format!("{base}/api/v1/playlists"))
+            .header("cookie", &member_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(kicked.status(), 401);
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

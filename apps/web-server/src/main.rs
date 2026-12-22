@@ -1,11 +1,14 @@
 use std::path::PathBuf;
 
 use lemusic_core::LeMusicCore;
-use lemusic_http::{start_server, HttpServerConfig};
+use lemusic_http::{
+    start_multi_user_server, start_server, HttpServerConfig, MultiUserRuntime, RegistrationMode,
+};
 use lemusic_platform_server::create_server_adapters;
 
 /// Standalone pure-Rust self-hosted LeMusic Web Server (NAS / Docker / Linux / Windows)
-/// 100% shares `crates/lemusic-core` with the desktop client — zero Node.js runtime required!
+/// Supports multi-user isolated accounts with shared audio disk cache by default
+/// (or legacy single-password mode via `LEMUSIC_AUTH_MODE=legacy`).
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -24,11 +27,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let data_dir = std::env::var_os("LEMUSIC_DATA_DIR")
         .or_else(|| std::env::var_os("DATA_DIR"))
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("lemusic_data"));
     let master_key = std::env::var("LEMUSIC_MASTER_KEY").ok();
     let access_password = std::env::var("LEMUSIC_ACCESS_PASSWORD")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let auth_mode = std::env::var("LEMUSIC_AUTH_MODE")
+        .unwrap_or_else(|_| "accounts".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let registration_mode =
+        RegistrationMode::from_env_str(std::env::var("LEMUSIC_REGISTRATION_MODE").ok().as_deref());
 
     let dist_dir = std::env::var_os("LEMUSIC_WEB_DIST")
         .map(PathBuf::from)
@@ -42,37 +52,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         });
 
-    let adapters = create_server_adapters(data_dir, master_key.as_deref())?;
-    let core = LeMusicCore::new(adapters)?;
-    core.start_background_tasks();
+    let mut handle = if auth_mode == "legacy" || auth_mode == "password" {
+        let adapters = create_server_adapters(Some(data_dir.clone()), master_key.as_deref())?;
+        let core = LeMusicCore::new(adapters)?;
+        core.start_headless_tasks();
 
-    let mut handle = start_server(
-        core,
-        HttpServerConfig {
-            bind_addr: bind_addr.clone(),
-            dist_dir: dist_dir.clone(),
-            access_password: access_password.clone(),
-            mode: "server".to_string(),
-            remote_control_enabled: false,
-        },
-    )
-    .await?;
+        let h = start_server(
+            core,
+            HttpServerConfig {
+                bind_addr: bind_addr.clone(),
+                dist_dir: dist_dir.clone(),
+                access_password: access_password.clone(),
+                mode: "server".to_string(),
+                remote_control_enabled: false,
+            },
+        )
+        .await?;
 
-    tracing::info!(
-        "LeMusic Server 已启动: http://{} (鉴权={}, 前端目录={:?})",
-        handle.local_addr,
-        if access_password.is_some() {
-            "已开启访问口令"
-        } else {
-            "未设置口令"
-        },
-        dist_dir
-    );
-    if host != "127.0.0.1" && host != "localhost" && access_password.is_none() {
-        tracing::warn!(
-            "检测到监听非本机地址 ({host}) 且未设置 LEMUSIC_ACCESS_PASSWORD，公网部署强烈建议配置访问口令！"
+        tracing::info!(
+            "LeMusic Server 已启动 (单用户兼容模式): http://{} (鉴权={}, 前端目录={:?})",
+            h.local_addr,
+            if access_password.is_some() {
+                "访问口令"
+            } else {
+                "无口令"
+            },
+            dist_dir
         );
-    }
+        h
+    } else {
+        let runtime = MultiUserRuntime::new(data_dir.clone(), master_key, registration_mode)?;
+        let user_count = runtime.accounts().count_users().unwrap_or(0);
+        let h = start_multi_user_server(
+            runtime,
+            HttpServerConfig {
+                bind_addr: bind_addr.clone(),
+                dist_dir: dist_dir.clone(),
+                access_password: access_password.clone(),
+                mode: "server".to_string(),
+                remote_control_enabled: false,
+            },
+        )
+        .await?;
+
+        tracing::info!(
+            "LeMusic Server 已启动 (多账户隔离 + 共享音频缓存): http://{} (已有账号={}, 注册策略={}, 首次初始化口令保护={}, 前端目录={:?})",
+            h.local_addr,
+            user_count,
+            registration_mode.as_str(),
+            access_password.is_some(),
+            dist_dir
+        );
+        if user_count == 0 && host != "127.0.0.1" && host != "localhost" && access_password.is_none()
+        {
+            tracing::warn!(
+                "检测到公网监听 ({host}) 且尚未初始化管理员账号，建议设置 LEMUSIC_ACCESS_PASSWORD 保护首次管理员创建！"
+            );
+        }
+        h
+    };
 
     wait_for_shutdown().await;
     tracing::info!("收到退出信号，正在优雅关闭 LeMusic Server...");

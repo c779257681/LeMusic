@@ -60,6 +60,7 @@ impl SystemMediaBridge for NoopMediaBridge {
 /// Server / Docker / NAS path resolver driven by LEMUSIC_DATA_DIR / DATA_DIR
 pub struct ServerPathProvider {
     data_dir: PathBuf,
+    cache_dir: PathBuf,
 }
 
 impl ServerPathProvider {
@@ -68,9 +69,17 @@ impl ServerPathProvider {
             .or_else(|| std::env::var_os("LEMUSIC_DATA_DIR").map(PathBuf::from))
             .or_else(|| std::env::var_os("DATA_DIR").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("lemusic_data"));
-        let _ = fs::create_dir_all(&dir);
-        let _ = fs::create_dir_all(dir.join("cache"));
-        Self { data_dir: dir }
+        let cache_dir = dir.join("cache");
+        Self::new_with_shared_cache(dir, cache_dir)
+    }
+
+    pub fn new_with_shared_cache(data_dir: PathBuf, cache_dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&data_dir);
+        let _ = fs::create_dir_all(&cache_dir);
+        Self {
+            data_dir,
+            cache_dir,
+        }
     }
 }
 
@@ -80,7 +89,7 @@ impl PathProvider for ServerPathProvider {
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.data_dir.join("cache")
+        self.cache_dir.clone()
     }
 
     fn db_path(&self) -> PathBuf {
@@ -89,6 +98,26 @@ impl PathProvider for ServerPathProvider {
 
     fn is_portable(&self) -> bool {
         true
+    }
+}
+
+/// Load or generate a persistent 32-byte server master key from env or `<key_dir>/.master.key`
+pub fn load_or_create_server_master_key(
+    key_dir: &Path,
+    master_key_override: Option<&str>,
+) -> DomainResult<[u8; 32]> {
+    fs::create_dir_all(key_dir).map_err(|e| DomainError::Storage(e.to_string()))?;
+    let rng = SystemRandom::new();
+    if let Some(secret) = master_key_override.filter(|s| !s.is_empty()) {
+        Ok(derive_key(secret.as_bytes()))
+    } else if let Ok(env_secret) = std::env::var("LEMUSIC_MASTER_KEY") {
+        if !env_secret.is_empty() {
+            Ok(derive_key(env_secret.as_bytes()))
+        } else {
+            load_or_create_key_file(key_dir, &rng)
+        }
+    } else {
+        load_or_create_key_file(key_dir, &rng)
     }
 }
 
@@ -101,25 +130,21 @@ pub struct EncryptedFileSecretStore {
 
 impl EncryptedFileSecretStore {
     pub fn new(data_dir: PathBuf, master_key_override: Option<&str>) -> DomainResult<Self> {
+        let key_dir = data_dir.clone();
+        Self::new_with_key_dir(data_dir, key_dir, master_key_override)
+    }
+
+    pub fn new_with_key_dir(
+        data_dir: PathBuf,
+        key_dir: PathBuf,
+        master_key_override: Option<&str>,
+    ) -> DomainResult<Self> {
         fs::create_dir_all(&data_dir).map_err(|e| DomainError::Storage(e.to_string()))?;
-        let rng = SystemRandom::new();
-
-        let key_bytes = if let Some(secret) = master_key_override.filter(|s| !s.is_empty()) {
-            derive_key(secret.as_bytes())
-        } else if let Ok(env_secret) = std::env::var("LEMUSIC_MASTER_KEY") {
-            if !env_secret.is_empty() {
-                derive_key(env_secret.as_bytes())
-            } else {
-                load_or_create_key_file(&data_dir, &rng)?
-            }
-        } else {
-            load_or_create_key_file(&data_dir, &rng)?
-        };
-
+        let key_bytes = load_or_create_server_master_key(&key_dir, master_key_override)?;
         Ok(Self {
             data_dir,
             key_bytes,
-            rng,
+            rng: SystemRandom::new(),
         })
     }
 
@@ -281,6 +306,39 @@ pub fn create_server_adapters(
     let paths = Arc::new(ServerPathProvider::new(data_dir));
     let secret_store = Arc::new(EncryptedFileSecretStore::new(
         paths.data_dir(),
+        master_key,
+    )?);
+    Ok(PlatformAdapters {
+        audio_output: Arc::new(NoopAudioOutput),
+        secret_store,
+        media_bridge: Arc::new(NoopMediaBridge),
+        paths,
+    })
+}
+
+/// Build an isolated per-user PlatformAdapters bundle backed by a shared audio cache directory
+/// and the root server master key (`<root_data_dir>/.master.key` or `LEMUSIC_MASTER_KEY`).
+pub fn create_user_server_adapters(
+    root_data_dir: &Path,
+    user_id: &str,
+    shared_cache_dir: &Path,
+    master_key: Option<&str>,
+) -> DomainResult<PlatformAdapters> {
+    if user_id.is_empty()
+        || user_id.contains('/')
+        || user_id.contains('\\')
+        || user_id.contains("..")
+    {
+        return Err(DomainError::InvalidInput("非法的用户标识".into()));
+    }
+    let user_dir = root_data_dir.join("users").join(user_id);
+    let paths = Arc::new(ServerPathProvider::new_with_shared_cache(
+        user_dir.clone(),
+        shared_cache_dir.to_path_buf(),
+    ));
+    let secret_store = Arc::new(EncryptedFileSecretStore::new_with_key_dir(
+        user_dir,
+        root_data_dir.to_path_buf(),
         master_key,
     )?);
     Ok(PlatformAdapters {
