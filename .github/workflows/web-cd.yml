@@ -49,6 +49,8 @@ jobs:
       - name: Test server & HTTP gateway
         run: |
           cargo test --locked \
+            -p lemusic-ai \
+            -p lemusic-search \
             -p lemusic-core \
             -p lemusic-http \
             -p lemusic-platform-server \

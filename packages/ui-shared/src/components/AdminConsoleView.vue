@@ -2160,7 +2160,7 @@ function statusLabel(status: string): string {
           <div class="text-sm font-bold text-[var(--lm-text)]">服务运行信息</div>
           <div class="grid grid-cols-2 gap-y-1.5 text-[var(--lm-text-secondary)]">
             <span>核心版本</span>
-            <span class="font-mono text-[var(--lm-text)]">v{{ sysConfig?.server_version || "0.1.0" }}</span>
+            <span class="font-mono text-[var(--lm-text)]">v{{ sysConfig?.server_version || "0.1.1" }}</span>
             <span>认证模式</span>
             <span class="font-mono text-[var(--lm-text)]">{{ sysConfig?.auth_mode || "local" }}</span>
             <span>已注册账号数</span>

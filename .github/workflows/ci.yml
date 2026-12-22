@@ -69,6 +69,8 @@ jobs:
           if [ -d crates/lemusic-http ]; then
             cargo test --locked \
               -p lemusic-domain \
+              -p lemusic-ai \
+              -p lemusic-search \
               -p lemusic-storage \
               -p lemusic-provider \
               -p lemusic-audio \

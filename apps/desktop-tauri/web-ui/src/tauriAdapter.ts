@@ -226,7 +226,7 @@ export class TauriTransport implements CoreTransport {
     }
     return {
       ok: true,
-      version: "0.1.0",
+      version: "0.1.1",
       mode: "desktop-local",
       remote_control_enabled: false,
       auth_required: false,
