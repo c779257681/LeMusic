@@ -465,26 +465,51 @@ async function toggleLanServer() {
       <form
         v-if="showPwForm"
         @submit.prevent="submitChangePassword"
+        autocomplete="off"
         class="pt-3 border-t border-[var(--lm-border)] grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs"
       >
         <input
           v-model="curPw"
-          type="password"
+          type="text"
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
+          data-lpignore="true"
+          data-1p-ignore="true"
           placeholder="当前密码"
-          class="px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+          @copy.prevent
+          @cut.prevent
+          class="lm-secret-mask px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
         />
         <input
           v-model="newPw"
-          type="password"
+          type="text"
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
+          data-lpignore="true"
+          data-1p-ignore="true"
           placeholder="新密码（至少 6 位）"
-          class="px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+          @copy.prevent
+          @cut.prevent
+          class="lm-secret-mask px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
         />
         <div class="flex gap-2">
           <input
             v-model="confirmPw"
-            type="password"
+            type="text"
+            autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            data-lpignore="true"
+            data-1p-ignore="true"
             placeholder="确认新密码"
-            class="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+            @copy.prevent
+            @cut.prevent
+            class="lm-secret-mask flex-1 min-w-0 px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
           />
           <button
             type="submit"
@@ -572,25 +597,36 @@ async function toggleLanServer() {
       <form
         v-if="showNewUserForm"
         @submit.prevent="createAdminUser"
+        autocomplete="off"
         class="p-3 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs"
       >
         <input
           v-model="newUserName"
           type="text"
+          autocomplete="off"
           placeholder="用户名（英文/数字）"
           class="px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
         />
         <input
           v-model="newUserDisplay"
           type="text"
+          autocomplete="off"
           placeholder="昵称（可选）"
           class="px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
         />
         <input
           v-model="newUserPass"
-          type="password"
+          type="text"
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
+          data-lpignore="true"
+          data-1p-ignore="true"
           placeholder="初始密码（>=6位）"
-          class="px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+          @copy.prevent
+          @cut.prevent
+          class="lm-secret-mask px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
         />
         <select
           v-model="newUserRole"
@@ -759,13 +795,22 @@ async function toggleLanServer() {
             <form
               v-if="resetTargetId === u.id"
               @submit.prevent="submitResetUserPassword(u)"
+              autocomplete="off"
               class="pt-2 border-t border-[var(--lm-border)] flex items-center gap-2"
             >
               <input
                 v-model="resetPasswordVal"
-                type="password"
+                type="text"
+                autocomplete="off"
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
                 placeholder="输入新的登录密码（至少 6 位）"
-                class="flex-1 px-3 py-1.5 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+                @copy.prevent
+                @cut.prevent
+                class="lm-secret-mask flex-1 px-3 py-1.5 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
               />
               <button
                 type="submit"
@@ -819,10 +864,18 @@ async function toggleLanServer() {
         <label class="space-y-1">
           <span class="text-[var(--lm-text-secondary)]">访问口令（可选，留空为局域网免密）</span>
           <input
-            type="password"
+            type="text"
             v-model="lanPassword"
+            autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            data-lpignore="true"
+            data-1p-ignore="true"
             placeholder="建议在公共 Wi-Fi 下设置口令"
-            class="w-full px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)]"
+            @copy.prevent
+            @cut.prevent
+            class="lm-secret-mask w-full px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)]"
           />
         </label>
       </div>

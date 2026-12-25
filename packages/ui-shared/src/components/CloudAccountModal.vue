@@ -1,10 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { Cloud, KeyRound, ShieldCheck, UserPlus, X, RefreshCw } from "lucide-vue-next";
+import { Cloud, Eye, EyeOff, KeyRound, ShieldCheck, UserPlus, X, RefreshCw } from "lucide-vue-next";
 import { useAppStore } from "@lemusic/app-state";
 import type { ServerHealth } from "@lemusic/core-sdk";
 
 const LAST_URL_KEY = "lemusic_last_cloud_url_v1";
+const ALLOW_AUTOFILL_KEY = "lemusic_allow_browser_autofill_v1";
+
+function loadAllowAutofill(): boolean {
+  if (typeof localStorage === "undefined") return false;
+  return localStorage.getItem(ALLOW_AUTOFILL_KEY) === "1";
+}
 
 const store = useAppStore();
 
@@ -12,6 +18,8 @@ const serverUrl = ref("");
 const probedUrl = ref("");
 const probedHealth = ref<ServerHealth | null>(null);
 const activeTab = ref<"login" | "register">("login");
+const allowBrowserAutofill = ref<boolean>(loadAllowAutofill());
+const showPassword = ref(false);
 
 const username = ref("");
 const displayName = ref("");
@@ -29,11 +37,30 @@ const setupRequiresPassword = computed(() => Boolean(probedHealth.value?.setup_r
 const registrationMode = computed(() => probedHealth.value?.registration_mode ?? "invite_only");
 const canRegister = computed(() => registrationMode.value !== "closed");
 
+const secretInputType = computed(() =>
+  showPassword.value ? "text" : allowBrowserAutofill.value ? "password" : "text"
+);
+const useSecretMask = computed(() => !showPassword.value && !allowBrowserAutofill.value);
+
+function blockMaskedCopy(e: ClipboardEvent) {
+  if (!showPassword.value) {
+    e.preventDefault();
+  }
+}
+
+watch(allowBrowserAutofill, (val) => {
+  if (typeof localStorage !== "undefined") {
+    localStorage.setItem(ALLOW_AUTOFILL_KEY, val ? "1" : "0");
+  }
+});
+
 watch(
   () => store.showCloudModal,
   (open) => {
     if (!open) return;
     errorMsg.value = "";
+    showPassword.value = false;
+    allowBrowserAutofill.value = loadAllowAutofill();
     const saved =
       store.cloudStatus?.server_url ||
       (typeof localStorage !== "undefined" ? localStorage.getItem(LAST_URL_KEY) : "") ||
@@ -46,6 +73,7 @@ watch(
 
 watch(activeTab, () => {
   errorMsg.value = "";
+  showPassword.value = false;
 });
 
 async function probe() {
@@ -203,13 +231,16 @@ function resetProbe() {
       </div>
 
       <!-- Step 1: Server URL -->
-      <form v-if="!probedHealth" @submit.prevent="probe" class="space-y-3">
+      <form v-if="!probedHealth" @submit.prevent="probe" autocomplete="off" class="space-y-3">
         <label class="block space-y-1.5">
           <span class="text-xs font-medium text-[var(--lm-text-secondary)]">LeMusic 服务器地址</span>
           <input
             v-model="serverUrl"
             type="text"
-            autofocus
+            autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
             placeholder="例如：http://118.190.132.242 或 https://music.example.com"
             class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
           />
@@ -245,7 +276,12 @@ function resetProbe() {
         </div>
 
         <!-- Step 2A: First-time Admin setup -->
-        <form v-if="needsSetup" @submit.prevent="submitSetup" class="space-y-3">
+        <form
+          v-if="needsSetup"
+          @submit.prevent="submitSetup"
+          :autocomplete="allowBrowserAutofill ? 'on' : 'off'"
+          class="space-y-3"
+        >
           <div class="flex items-center gap-2 text-xs font-semibold text-[var(--lm-accent)]">
             <ShieldCheck class="w-4 h-4" />
             该服务器尚未初始化，将创建首个管理员账号
@@ -254,36 +290,69 @@ function resetProbe() {
           <input
             v-model="username"
             type="text"
-            autofocus
+            :autocomplete="allowBrowserAutofill ? 'username' : 'off'"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            data-lpignore="true"
+            data-1p-ignore="true"
             placeholder="管理员用户名（英文/数字）"
             class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
           />
           <input
             v-model="displayName"
             type="text"
+            autocomplete="off"
             placeholder="昵称（可选）"
             class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
           />
           <div class="grid grid-cols-2 gap-2.5">
             <input
               v-model="password"
-              type="password"
+              :type="secretInputType"
+              :autocomplete="allowBrowserAutofill ? 'new-password' : 'off'"
+              autocapitalize="off"
+              autocorrect="off"
+              spellcheck="false"
+              data-lpignore="true"
+              data-1p-ignore="true"
               placeholder="设置密码（>=6位）"
+              @copy="blockMaskedCopy"
+              @cut="blockMaskedCopy"
               class="px-3 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+              :class="{ 'lm-secret-mask': useSecretMask }"
             />
             <input
               v-model="confirmPassword"
-              type="password"
+              :type="secretInputType"
+              :autocomplete="allowBrowserAutofill ? 'new-password' : 'off'"
+              autocapitalize="off"
+              autocorrect="off"
+              spellcheck="false"
+              data-lpignore="true"
+              data-1p-ignore="true"
               placeholder="确认密码"
+              @copy="blockMaskedCopy"
+              @cut="blockMaskedCopy"
               class="px-3 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+              :class="{ 'lm-secret-mask': useSecretMask }"
             />
           </div>
           <input
             v-if="setupRequiresPassword"
             v-model="setupPassword"
-            type="password"
+            :type="secretInputType"
+            autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            data-lpignore="true"
+            data-1p-ignore="true"
             placeholder="服务器部署口令（.env 中的 LEMUSIC_ACCESS_PASSWORD）"
+            @copy="blockMaskedCopy"
+            @cut="blockMaskedCopy"
             class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+            :class="{ 'lm-secret-mask': useSecretMask }"
           />
 
           <p v-if="errorMsg" class="text-xs text-rose-500">{{ errorMsg }}</p>
@@ -330,20 +399,54 @@ function resetProbe() {
             </button>
           </div>
 
-          <form v-if="activeTab === 'login' || !canRegister" @submit.prevent="submitLogin" class="space-y-3">
+          <form
+            v-if="activeTab === 'login' || !canRegister"
+            @submit.prevent="submitLogin"
+            :autocomplete="allowBrowserAutofill ? 'on' : 'off'"
+            class="space-y-3"
+          >
             <input
               v-model="username"
               type="text"
-              autofocus
+              :autocomplete="allowBrowserAutofill ? 'username' : 'off'"
+              autocapitalize="off"
+              autocorrect="off"
+              spellcheck="false"
+              data-lpignore="true"
+              data-1p-ignore="true"
               placeholder="用户名"
               class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
             />
-            <input
-              v-model="password"
-              type="password"
-              placeholder="密码"
-              class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
-            />
+            <div class="relative flex items-center">
+              <input
+                v-model="password"
+                :type="secretInputType"
+                :autocomplete="allowBrowserAutofill ? 'current-password' : 'off'"
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                placeholder="密码"
+                @copy="blockMaskedCopy"
+                @cut="blockMaskedCopy"
+                class="w-full pr-10 px-3.5 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+                :class="{ 'lm-secret-mask': useSecretMask }"
+              />
+              <button
+                type="button"
+                @click="showPassword = !showPassword"
+                class="absolute right-2.5 p-1 text-[var(--lm-text-muted)] hover:text-[var(--lm-text)] cursor-pointer"
+                :title="showPassword ? '隐藏密码' : '显示密码'"
+              >
+                <EyeOff v-if="showPassword" class="w-4 h-4" />
+                <Eye v-else class="w-4 h-4" />
+              </button>
+            </div>
+            <label class="flex items-center gap-2 text-[11px] text-[var(--lm-text-muted)] cursor-pointer select-none">
+              <input type="checkbox" v-model="allowBrowserAutofill" class="accent-[var(--lm-accent)]" />
+              <span>允许浏览器自动填充密码（关闭可避免唤起 Windows Hello 弹窗）</span>
+            </label>
             <p v-if="errorMsg" class="text-xs text-rose-500">{{ errorMsg }}</p>
             <button
               type="submit"
@@ -354,37 +457,68 @@ function resetProbe() {
             </button>
           </form>
 
-          <form v-else @submit.prevent="submitRegister" class="space-y-3">
+          <form
+            v-else
+            @submit.prevent="submitRegister"
+            :autocomplete="allowBrowserAutofill ? 'on' : 'off'"
+            class="space-y-3"
+          >
             <input
               v-model="username"
               type="text"
+              :autocomplete="allowBrowserAutofill ? 'username' : 'off'"
+              autocapitalize="off"
+              autocorrect="off"
+              spellcheck="false"
+              data-lpignore="true"
+              data-1p-ignore="true"
               placeholder="用户名（2～32 位英文/数字）"
               class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
             />
             <input
               v-model="displayName"
               type="text"
+              autocomplete="off"
               placeholder="昵称（可选）"
               class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
             />
             <div class="grid grid-cols-2 gap-2.5">
               <input
                 v-model="password"
-                type="password"
+                :type="secretInputType"
+                :autocomplete="allowBrowserAutofill ? 'new-password' : 'off'"
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
                 placeholder="设置密码（>=6位）"
+                @copy="blockMaskedCopy"
+                @cut="blockMaskedCopy"
                 class="px-3 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+                :class="{ 'lm-secret-mask': useSecretMask }"
               />
               <input
                 v-model="confirmPassword"
-                type="password"
+                :type="secretInputType"
+                :autocomplete="allowBrowserAutofill ? 'new-password' : 'off'"
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
                 placeholder="确认密码"
+                @copy="blockMaskedCopy"
+                @cut="blockMaskedCopy"
                 class="px-3 py-2.5 rounded-xl text-sm bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
+                :class="{ 'lm-secret-mask': useSecretMask }"
               />
             </div>
             <input
               v-if="registrationMode === 'invite_only'"
               v-model="inviteCode"
               type="text"
+              autocomplete="off"
               placeholder="邀请码（例如：LM-XXXX-XXXX）"
               class="w-full px-3.5 py-2.5 rounded-xl text-sm font-mono uppercase bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none focus:border-[var(--lm-accent)]"
             />

@@ -1137,7 +1137,7 @@ function statusLabel(status: string): string {
             <div class="relative flex items-center">
               <input
                 v-model="providerForm.api_key"
-                :type="showApiKeyText ? 'text' : 'password'"
+                type="text"
                 :disabled="providerForm.clear_api_key"
                 :placeholder="
                   editingHasKey
@@ -1147,7 +1147,15 @@ function statusLabel(status: string): string {
                       : '输入 sk-... 密钥'
                 "
                 autocomplete="off"
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                @copy="(e) => { if (!showApiKeyText) e.preventDefault(); }"
+                @cut="(e) => { if (!showApiKeyText) e.preventDefault(); }"
                 class="w-full pr-10 px-3 py-2 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] text-[var(--lm-text)] font-mono outline-none focus:border-[var(--lm-accent)] disabled:opacity-50"
+                :class="{ 'lm-secret-mask': !showApiKeyText }"
               />
               <button
                 type="button"
@@ -1944,25 +1952,36 @@ function statusLabel(status: string): string {
         <form
           v-if="showNewUserForm"
           @submit.prevent="createAdminUser"
+          autocomplete="off"
           class="p-3 rounded-xl bg-[var(--lm-main-bg)] border border-[var(--lm-border)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs"
         >
           <input
             v-model="newUserName"
             type="text"
+            autocomplete="off"
             placeholder="用户名（英文/数字）"
             class="px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
           />
           <input
             v-model="newUserDisplay"
             type="text"
+            autocomplete="off"
             placeholder="昵称（可选）"
             class="px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
           />
           <input
             v-model="newUserPass"
-            type="password"
+            type="text"
+            autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            data-lpignore="true"
+            data-1p-ignore="true"
             placeholder="初始密码（>=6位）"
-            class="px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+            @copy.prevent
+            @cut.prevent
+            class="lm-secret-mask px-3 py-2 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
           />
           <select
             v-model="newUserRole"
@@ -2051,13 +2070,22 @@ function statusLabel(status: string): string {
             <form
               v-if="resetTargetId === u.id"
               @submit.prevent="submitResetUserPassword(u)"
+              autocomplete="off"
               class="pt-2 border-t border-[var(--lm-border)] flex items-center gap-2"
             >
               <input
                 v-model="resetPasswordVal"
-                type="password"
+                type="text"
+                autocomplete="off"
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
                 placeholder="输入新的登录密码（至少 6 位）"
-                class="flex-1 px-3 py-1.5 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
+                @copy.prevent
+                @cut.prevent
+                class="lm-secret-mask flex-1 px-3 py-1.5 rounded-lg bg-[var(--lm-surface)] border border-[var(--lm-border)] text-[var(--lm-text)] outline-none"
               />
               <button
                 type="submit"
