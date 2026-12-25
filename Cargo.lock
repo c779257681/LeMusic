@@ -2087,7 +2087,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lemusic"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lemusic-core",
  "lemusic-domain",
@@ -2107,7 +2107,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-ai"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "chrono",
@@ -2131,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lemusic-domain",
  "parking_lot",
@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lemusic-core",
  "lemusic-domain",
@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "lemusic-ai",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-domain"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "serde",
@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-http"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-importer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lemusic-domain",
  "lemusic-provider",
@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-platform-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "lemusic-domain",
@@ -2242,7 +2242,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-platform-win"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "cpal",
@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-provider"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2277,7 +2277,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-recognizer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lemusic-audio",
  "lemusic-domain",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-recommender"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "lemusic-domain",
@@ -2303,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-search"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lemusic-domain",
  "regex",
@@ -2312,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lemusic-core",
  "lemusic-domain",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "lemusic-storage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "lemusic-domain",
