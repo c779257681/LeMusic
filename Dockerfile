@@ -17,8 +17,14 @@ COPY apps/web-server/ apps/web-server/
 RUN cargo build --locked --release -p lemusic-server
 
 FROM debian:bookworm-slim
+ARG LEMUSIC_UID=1000
+ARG LEMUSIC_GID=1000
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
-RUN useradd --system --create-home --home-dir /app lemusic && mkdir -p /data && chown lemusic:lemusic /data
+RUN groupadd --gid "${LEMUSIC_GID}" lemusic \
+    && useradd --uid "${LEMUSIC_UID}" --gid "${LEMUSIC_GID}" --create-home --home-dir /app --shell /usr/sbin/nologin lemusic \
+    && chmod 755 /app \
+    && mkdir -p /data \
+    && chown "${LEMUSIC_UID}:${LEMUSIC_GID}" /data
 WORKDIR /app
 ENV HOST=0.0.0.0 \
     PORT=8080 \

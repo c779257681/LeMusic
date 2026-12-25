@@ -16,4 +16,5 @@ Thumbs.db
 /apps/web-app/dist/
 /apps/web-app/node_modules/
 /apps/web-server/data/
+/data/
 lemusic_data/

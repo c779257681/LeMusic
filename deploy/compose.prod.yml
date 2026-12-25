@@ -3,6 +3,7 @@ services:
     image: ${LEMUSIC_IMAGE:-ghcr.io/c779257681/lemusic:web-latest}
     restart: unless-stopped
     init: true
+    user: "${LEMUSIC_UID:-1000}:${LEMUSIC_GID:-1000}"
     env_file:
       - .env
     environment:
@@ -12,11 +13,8 @@ services:
     ports:
       - "${LEMUSIC_BIND:-127.0.0.1}:${LEMUSIC_PORT:-8080}:8080"
     volumes:
-      - music-data:/data
+      - ./data:/data
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-
-volumes:
-  music-data:

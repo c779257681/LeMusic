@@ -156,7 +156,7 @@ jobs:
         run: |
           set -euo pipefail
           SSH_PORT="${DEPLOY_PORT:-22}"
-          TARGET_DIR="${DEPLOY_PATH:-/opt/lemusic}"
+          TARGET_DIR="${DEPLOY_PATH:-/www/docker/lemusic}"
 
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
@@ -185,9 +185,9 @@ jobs:
             SCP_OPTS+=(-o StrictHostKeyChecking=accept-new)
           fi
 
-          # Ensure target directory exists and upload latest compose.prod.yml (never touches .env!)
-          ssh "${SSH_OPTS[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p $(printf '%q' "$TARGET_DIR")"
-          scp "${SCP_OPTS[@]}" deploy/compose.prod.yml "${DEPLOY_USER}@${DEPLOY_HOST}:${TARGET_DIR}/compose.yaml"
+          # Ensure target directory & ./data bind-mount directory exist, and upload latest compose.prod.yml as docker-compose.yml (never touches .env or ./data!)
+          ssh "${SSH_OPTS[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p $(printf '%q' "$TARGET_DIR/data")"
+          scp "${SCP_OPTS[@]}" deploy/compose.prod.yml "${DEPLOY_USER}@${DEPLOY_HOST}:${TARGET_DIR}/docker-compose.yml"
 
           # Pull exact SHA image and roll out with health verification (pass secrets via stdin, not ps args)
           {
@@ -199,10 +199,20 @@ jobs:
           set -euo pipefail
           cd "$TARGET_DIR"
 
+          # Remove legacy compose.yaml/compose.yml so Docker Compose CLI and BT Panel share docker-compose.yml
+          for legacy_file in compose.yaml compose.yml; do
+            if [ -f "$legacy_file" ]; then
+              echo "Removing legacy $TARGET_DIR/$legacy_file (unified to docker-compose.yml)"
+              rm -f "$legacy_file"
+            fi
+          done
+
           if [ ! -f .env ]; then
             echo "::warning::未找到 $TARGET_DIR/.env，将使用默认环境变量启动（建议在 VPS 创建 .env 配置 LEMUSIC_ACCESS_PASSWORD）"
             touch .env
           fi
+
+          mkdir -p "$TARGET_DIR/data"
 
           if [ -n "$GHCR_TOKEN" ]; then
             printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
@@ -211,6 +221,41 @@ jobs:
           export LEMUSIC_IMAGE="$IMAGE_REF"
           echo "Deploying $LEMUSIC_IMAGE in $TARGET_DIR ..."
           docker compose pull
+
+          # Ensure ./data bind-mount directory ownership matches LEMUSIC_UID:LEMUSIC_GID (default 1000:1000)
+          DATA_UID="$(grep -E '^[[:space:]]*LEMUSIC_UID=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | sed 's/#.*//' | tr -d '[:space:]"'\''\r' || true)"
+          DATA_GID="$(grep -E '^[[:space:]]*LEMUSIC_GID=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | sed 's/#.*//' | tr -d '[:space:]"'\''\r' || true)"
+          DATA_UID="${DATA_UID:-1000}"
+          DATA_GID="${DATA_GID:-1000}"
+          case "${DATA_UID}:${DATA_GID}" in
+            *[!0-9:]*)
+              echo "::warning::LEMUSIC_UID/LEMUSIC_GID (${DATA_UID}:${DATA_GID}) 非纯数字，跳过自动修正 ./data 属主"
+              ;;
+            *)
+              if [ "$(id -u)" = "0" ]; then
+                chown -R "${DATA_UID}:${DATA_GID}" "$TARGET_DIR/data"
+              else
+                NEED_CHOWN=0
+                if [ "$(stat -c '%u:%g' "$TARGET_DIR/data" 2>/dev/null || true)" != "${DATA_UID}:${DATA_GID}" ]; then
+                  NEED_CHOWN=1
+                elif [ -n "$(find "$TARGET_DIR/data" -maxdepth 2 \( ! -uid "$DATA_UID" -o ! -gid "$DATA_GID" \) -print -quit 2>/dev/null || echo mismatch)" ]; then
+                  NEED_CHOWN=1
+                fi
+                if [ "$NEED_CHOWN" = "1" ]; then
+                  echo "Aligning ownership of $TARGET_DIR/data -> ${DATA_UID}:${DATA_GID} ..."
+                  docker run --rm --user 0:0 -v "$TARGET_DIR/data:/data" "$LEMUSIC_IMAGE" chown -R "${DATA_UID}:${DATA_GID}" /data
+                fi
+              fi
+              ;;
+          esac
+
+          if [ -z "$(ls -A "$TARGET_DIR/data" 2>/dev/null)" ]; then
+            OLD_VOL="$(docker volume ls -q --filter name=music-data 2>/dev/null | head -n 1 || true)"
+            if [ -n "$OLD_VOL" ]; then
+              echo "::notice::检测到 $TARGET_DIR/data 为空但宿主机存在旧命名卷 $OLD_VOL；如需保留旧数据，请参考 docs/Web-Deployment.md 迁出到 $TARGET_DIR/data 后重启。"
+            fi
+          fi
+
           docker compose up -d --remove-orphans
 
           # Verify container health

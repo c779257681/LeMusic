@@ -142,10 +142,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke test container endpoints
+      - name: Smoke test container endpoints (with Bind Mount + custom UID/GID)
         run: |
+          DATA_DIR="$RUNNER_TEMP/lemusic-ci-data"
+          mkdir -p "$DATA_DIR"
           docker run -d --rm --name lemusic-ci-smoke \
+            --user "$(id -u):$(id -g)" \
             -p 127.0.0.1:18080:8080 \
+            -v "$DATA_DIR:/data" \
             -e LEMUSIC_ACCESS_PASSWORD=ci-secret \
             lemusic-web:ci-smoke
           trap 'docker logs lemusic-ci-smoke || true; docker rm -f lemusic-ci-smoke || true' EXIT
@@ -160,3 +164,5 @@ jobs:
           curl -fsS http://127.0.0.1:18080/ | grep -q 'manifest.webmanifest'
           curl -fsS http://127.0.0.1:18080/manifest.webmanifest | grep -q 'LeMusic'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/v1/playlists)" = "401"
+          test -f "$DATA_DIR/accounts.db"
+          test -f "$DATA_DIR/.master.key"
